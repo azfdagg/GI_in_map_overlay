@@ -1,0 +1,1 @@
+.venv\Scripts\python.exe clean_data.py --yes --redownload

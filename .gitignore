@@ -1,0 +1,27 @@
+# Виртуальное окружение и кэши Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Скачиваемые данные карты (создаются setup_data.py / clean_data.py)
+data/full_db.json
+data/teyvat_map.jpg
+data/map_meta.json
+data/cache/
+data/*.tmp*
+
+# Диагностические дампы (F6)
+data/debug/
+
+# Пользовательские данные: прогресс, метки, настройки, фильтры
+data/progress.db
+data/progress.db-wal
+data/progress.db-shm
+data/progress.json
+data/settings.json
+data/filters.json
+
+# Прочее
+*.log
