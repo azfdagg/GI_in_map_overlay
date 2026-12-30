@@ -9,6 +9,9 @@ __pycache__/
 data/full_db.json
 data/teyvat_map.jpg
 data/map_meta.json
+data/underground.json
+data/underground/
+data/icons/
 data/cache/
 data/*.tmp*
 

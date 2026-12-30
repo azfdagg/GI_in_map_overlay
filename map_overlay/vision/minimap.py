@@ -82,17 +82,25 @@ def _features(bgr: np.ndarray) -> np.ndarray:
 
 
 def _ui_icon_mask(bgr: np.ndarray) -> np.ndarray:
-    """Маска пикселей, похожих на наложенные UI-иконки (белые, жёлтые, бирюзовые и т.п.)."""
+    """Маска пикселей, похожих на наложенные UI-иконки (белые, жёлтые, бирюзовые и т.п.).
+
+    Маску имеет смысл строить на полноразмерном патче миникарты (до уменьшения
+    под масштаб карты): иначе мелкие иконки в городе размываются и перестают
+    отсекаться. После этого маска уменьшается вместе с патчем.
+    """
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-    white = (v >= 226) & (s <= 48)
-    yellow = (h >= 17) & (h <= 36) & (s >= 140) & (v >= 175)
-    purple = (h >= 128) & (h <= 172) & (s >= 80) & (v >= 140)
-    cyan = (h >= 84) & (h <= 106) & (s >= 160) & (v >= 170)
-    red = ((h <= 8) | (h >= 172)) & (s >= 130) & (v >= 140)
+    white = (v >= 220) & (s <= 60)
+    yellow = (h >= 14) & (h <= 40) & (s >= 120) & (v >= 150)
+    purple = (h >= 123) & (h <= 174) & (s >= 65) & (v >= 115)
+    cyan = (h >= 80) & (h <= 110) & (s >= 125) & (v >= 150)
+    red = ((h <= 8) | (h >= 172)) & (s >= 120) & (v >= 125)
     mask = (white | yellow | purple | cyan | red).astype(np.uint8)
     if mask.any():
-        mask = cv2.dilate(mask, np.ones((3, 3), np.uint8), iterations=1)
+        # Закрашиваем тёмные центры иконок с яркой обводкой и захватываем
+        # небольшой ореол вокруг них, чтобы иконки не давали градиентов в NCC.
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8), iterations=1)
+        mask = cv2.dilate(mask, np.ones((5, 5), np.uint8), iterations=1)
     return mask.astype(bool)
 
 
@@ -141,7 +149,9 @@ class MinimapLocalizer:
         if n_ann < 40:
             return None
 
-        ui = _ui_icon_mask(patch_m)
+        ui_s = _ui_icon_mask(patch)
+        ui_m = cv2.resize(ui_s.astype(np.float32), (side_m, side_m), interpolation=cv2.INTER_AREA)
+        ui = ui_m > 0.08
         mask = annulus & ~ui
         if int(mask.sum()) < 0.40 * n_ann:
             # в снежных/песчаных областях эвристика на иконки может вырезать

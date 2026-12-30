@@ -5,7 +5,7 @@
 Горячие клавиши:
   F7  — показать/скрыть интерактивное меню HUD (клики по оверлею)
   F8  — принудительная привязка по открытой карте мира
-  F9  — окно интерактивной карты и меток
+  F9  — окно интерактивной карты и точек HoYoLAB
   F6  — диагностический дамп (кадр + отчёт) в data/debug/
   F/А — отметить ближайшую цель как собранную (по изменению области лута)
   Esc — закрыть окно карты / отменить режим на карте
@@ -33,7 +33,9 @@ from PyQt6.QtCore import QObject, QPointF, Qt, QTimer  # noqa: E402
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon  # noqa: E402
 
-from map_overlay.capture import GameWindowFinder, enable_dpi_awareness  # noqa: E402
+from map_overlay.capture import (  # noqa: E402
+    GameWindowFinder, enable_dpi_awareness, foreground_hwnd,
+)
 from map_overlay.config import DEFAULT_SETTINGS, load_settings  # noqa: E402
 from map_overlay.hotkeys import GlobalHotkeys  # noqa: E402
 from map_overlay.mapdata import MapData  # noqa: E402
@@ -41,9 +43,10 @@ from map_overlay.points import DEFAULT_TYPES, GROUP_PALETTE, PointDatabase  # no
 from map_overlay.service import TrackingService  # noqa: E402
 from map_overlay.shapes import SHAPE_COUNT, shape_glyph  # noqa: E402
 from map_overlay.storage import Storage  # noqa: E402
-from map_overlay.ui.dialogs import FilterDialog, MarkEditDialog  # noqa: E402
+from map_overlay.ui.dialogs import FilterDialog  # noqa: E402
 from map_overlay.ui.hud import HudWindow  # noqa: E402
 from map_overlay.ui.map_window import MapWindow  # noqa: E402
+from map_overlay.ui.minimap_overlay import MinimapOverlay  # noqa: E402
 from map_overlay.ui.theme import COLORS  # noqa: E402
 from setup_data import ensure_data  # noqa: E402
 
@@ -150,6 +153,7 @@ class OverlayApp(QObject):
         self.storage = Storage(os.path.join("data", "progress.db"))
 
         self.active_types = self._load_filters()
+        self.target_layer = self._load_target_layer()
         self.filtered_idx = np.zeros(0, dtype=np.int64)
         self.collected_ids = set()
         self.rebuild_filtered()
@@ -170,6 +174,8 @@ class OverlayApp(QObject):
         self.hud.setWindowIcon(self.icon)
         self.map_win = MapWindow(self)
         self.map_win.setWindowIcon(self.icon)
+        # Прозрачный click-through оверлей меток поверх игровой мини-карты.
+        self.minimap_overlay = MinimapOverlay(self)
 
         self.tray = None
         self.tray_menu = None
@@ -268,6 +274,38 @@ class OverlayApp(QObject):
         except Exception as exc:
             print(f"[app] Не удалось сохранить {FILTERS_FILE}: {exc}")
 
+    TARGET_LAYERS = ("all", "surface", "underground")
+
+    def _load_target_layer(self) -> str:
+        try:
+            val = self.storage.get_setting("target_layer", "all")
+        except Exception:
+            return "all"
+        return val if val in self.TARGET_LAYERS else "all"
+
+    def set_target_layer(self, layer: str, source: str = "ui") -> bool:
+        """Сменить слой отслеживаемых целей: все / надземные / подземные."""
+        layer = layer if layer in self.TARGET_LAYERS else "all"
+        if layer == getattr(self, "target_layer", "all"):
+            return False
+        self.target_layer = layer
+        try:
+            self.storage.set_setting("target_layer", layer)
+        except Exception:
+            pass
+        self.rebuild_filtered()
+        map_win = getattr(self, "map_win", None)
+        if map_win is not None and hasattr(map_win, "on_target_layer_changed"):
+            map_win.on_target_layer_changed()
+        title = {"all": "все слои", "surface": "только надземные",
+                 "underground": "только подземные"}.get(layer, layer)
+        self._set_app_notice(
+            f"Слой целей: {title} (точек на карте: {len(self.filtered_idx)})", 2.5
+        )
+        if hasattr(self, "hud"):
+            self._update_hud(self.service.get_snapshot(), refresh_targets=True)
+        return True
+
     def set_active_types(self, types, source: str = "ui") -> bool:
         """Обновить активные категории, сохранить filters.json и пересобрать точки."""
         try:
@@ -301,6 +339,15 @@ class OverlayApp(QObject):
         if self.collected_ids and len(idx) > 0:
             collected = np.fromiter(self.collected_ids, dtype=np.int64)
             idx = idx[~np.isin(pd.ids[idx], collected)]
+        # Группировка целей по слоям (в т.ч. сундуков): надземные / подземные.
+        layer = getattr(self, "target_layer", "all")
+        ug = getattr(pd, "underground", None)
+        if layer in ("surface", "underground") and ug is not None and len(idx) > 0:
+            ug_arr = np.asarray(ug, dtype=bool)
+            if layer == "underground":
+                idx = idx[ug_arr[idx]]
+            else:
+                idx = idx[~ug_arr[idx]]
         self.filtered_idx = idx.astype(np.int64)
 
     # ------------------------------------------------------------- hotkeys
@@ -366,10 +413,42 @@ class OverlayApp(QObject):
         snap = self.service.get_snapshot()
         refresh_targets = (self._tick_count % 3 == 0) or not snap.has_position
         self._update_hud(snap, refresh_targets=refresh_targets)
+        self._update_minimap_overlay(snap)
         if self.map_win.isVisible() and self._tick_count % 4 == 0:
             self.map_win.canvas.update()
-            if self.map_win.canvas.selected_mark_id is None:
-                self.map_win._update_buttons()
+
+    def _update_minimap_overlay(self, snap):
+        """Показать/скрыть и обновить оверлей меток поверх миникарты игры."""
+        overlay = getattr(self, "minimap_overlay", None)
+        if overlay is None:
+            return
+        try:
+            show = overlay.should_show(snap)
+            if show:
+                # Оверлей нужен только когда игра на переднем плане; если
+                # активно наше окно (F9/фильтры), прячем, чтобы не рисовать
+                # метки поверх интерфейса приложения.
+                fg = foreground_hwnd()
+                game_hwnd = int(getattr(snap, "window_hwnd", 0) or 0)
+                if self.qt_app.activeWindow() is not None:
+                    show = False
+                elif fg and game_hwnd and fg != game_hwnd:
+                    show = False
+            if not show:
+                if overlay.isVisible():
+                    overlay.hide()
+                return
+            if not overlay.sync_window(snap):
+                if overlay.isVisible():
+                    overlay.hide()
+                return
+            overlay.set_snapshot(snap)
+            if not overlay.isVisible():
+                overlay.show()
+            else:
+                overlay.raise_()
+        except Exception:
+            traceback.print_exc()
 
     # ------------------------------------------------------------------ HUD
     def _update_hud(self, snap, refresh_targets: bool):
@@ -485,9 +564,13 @@ class OverlayApp(QObject):
             name = html.escape(pd.names[i])
             if len(name) > 46:
                 name = name[:45] + "…"
+            floor_tag = ""
+            if hasattr(pd, "is_underground") and pd.is_underground(i):
+                lbl = html.escape(str(pd.floor_label(i)))[:18]
+                floor_tag = f" <span style='color:#8b98a9'>[{lbl}]</span>"
             return (
                 f"<span style='color:{_hex_color(rgb)}'>{shape_glyph(sh)}</span> "
-                f"{_dir_arrow(dx, dy)} <b>{int(round(dist))} м</b> — {name}"
+                f"{_dir_arrow(dx, dy)} <b>{int(round(dist))} м</b> — {name}{floor_tag}"
             )
 
         # Точки для радара: всё в радиусе 250 м, попадающее в его поле, плюс
@@ -613,85 +696,52 @@ class OverlayApp(QObject):
         self._set_app_notice("Последний сбор отменён", 2.5)
         self.map_win.canvas.update()
 
+    def restore_collected(self, point_id: int) -> bool:
+        """Снять отметку сбора с метки (вернуть её на карту).
+
+        Используется переключателем «Скрытые метки»: клик по полупрозрачной
+        собранной метке или ПКМ → «Вернуть метку».
+        """
+        try:
+            pid = int(point_id)
+        except (TypeError, ValueError):
+            return False
+        pd = self.points_db
+        idx = None
+        index_by_id = getattr(pd, "index_by_id", None)
+        if isinstance(index_by_id, dict):
+            idx = index_by_id.get(pid)
+        try:
+            self.storage.remove_collected(pid)
+        except Exception as exc:
+            print(f"[loot] Не удалось вернуть метку id={pid}: {exc}")
+            return False
+        if getattr(self, "last_collected_id", None) == pid:
+            self.last_collected_id = None
+        self.rebuild_filtered()
+        name = pd.names[idx] if idx is not None and hasattr(pd, "names") else f"id={pid}"
+        print(f"[loot] Метка возвращена (сбор отменён): {name} id={pid}")
+        self._set_app_notice(f"Метка возвращена на карту: {name}", 3.0)
+        map_win = getattr(self, "map_win", None)
+        if map_win is not None and getattr(map_win, "canvas", None) is not None:
+            map_win.canvas.update()
+        hud = getattr(self, "hud", None)
+        if hud is not None and hasattr(hud, "set_targets") and hasattr(self, "service"):
+            try:
+                self._update_hud(self.service.get_snapshot(), refresh_targets=True)
+            except Exception:
+                pass
+        return True
+
     # -------------------------------------------------------------- filters
     def open_filters(self):
         parent = self.map_win if self.map_win.isVisible() else self.hud
-        dlg = FilterDialog(self.points_db.categories, self.active_types, parent)
+        dlg = FilterDialog(self.points_db.categories, self.active_types, parent,
+                           layer=getattr(self, "target_layer", "all"),
+                           data_dir=getattr(self.points_db, "data_dir", "data"))
         if dlg.exec():
             self.set_active_types(dlg.get_selected_types(), source="dialog")
-
-    # ----------------------------------------------------------------- marks
-    def _layers(self):
-        layers = []
-        for m in self.storage.list_marks():
-            if m.layer not in layers:
-                layers.append(m.layer)
-        return layers
-
-    def _dialog_parent(self):
-        return self.map_win if self.map_win.isVisible() else None
-
-    def add_mark_at(self, mx: float, my: float):
-        dlg = MarkEditDialog(self._dialog_parent(), None, self._layers(), default_layer="Метки")
-        if not dlg.exec():
-            return
-        vals = dlg.values()
-        mark_id = self.storage.add_mark(float(mx), float(my), vals["title"], vals["note"],
-                                        vals["layer"], vals["color"])
-        self.map_win.canvas.selected_mark_id = int(mark_id)
-        self.map_win.refresh_marks()
-        self.map_win._select_mark_in_list(int(mark_id))
-        self._set_app_notice(f"Метка «{vals['title']}» добавлена", 2.5)
-
-    def edit_mark(self, mark_id: int):
-        mark = self.storage.get_mark(mark_id)
-        if mark is None:
-            return
-        dlg = MarkEditDialog(self._dialog_parent(), mark, self._layers())
-        if not dlg.exec():
-            return
-        self.storage.update_mark(mark_id, **dlg.values())
-        self.map_win.canvas.selected_mark_id = int(mark_id)
-        self.map_win.refresh_marks()
-        self.map_win._select_mark_in_list(int(mark_id))
-        self._set_app_notice("Метка сохранена", 2.5)
-
-    def delete_mark(self, mark_id: int):
-        self.storage.delete_mark(mark_id)
-        if self.map_win.canvas.selected_mark_id == mark_id:
-            self.map_win.canvas.selected_mark_id = None
-        self.map_win.refresh_marks()
-        self._set_app_notice("Метка удалена", 2.5)
-
-    def move_mark(self, mark_id: int, mx: float, my: float):
-        mark = self.storage.get_mark(mark_id)
-        if mark is None:
-            return
-        self.storage.update_mark(mark_id, x=float(mx), y=float(my))
-        self.map_win.canvas.selected_mark_id = int(mark_id)
-        self.map_win.refresh_marks()
-        self._set_app_notice(f"Метка перемещена: X {mx:.0f}, Y {my:.0f}", 2.5)
-
-    def export_marks(self, path: str):
-        try:
-            count = self.storage.export_marks(path)
-        except Exception as exc:
-            QMessageBox.warning(self._dialog_parent(), "Экспорт меток", f"Не удалось сохранить:\n{exc}")
-            return
-        self._set_app_notice(f"Экспортировано меток: {count}", 3.0)
-        QMessageBox.information(self._dialog_parent(), "Экспорт меток",
-                                f"Сохранено меток: {count}\n{path}")
-
-    def import_marks(self, path: str):
-        try:
-            count = self.storage.import_marks(path)
-        except Exception as exc:
-            QMessageBox.warning(self._dialog_parent(), "Импорт меток", f"Не удалось прочитать файл:\n{exc}")
-            return
-        self.map_win.canvas.selected_mark_id = None
-        self.map_win.refresh_marks()
-        self._set_app_notice(f"Импортировано меток: {count}", 3.0)
-        QMessageBox.information(self._dialog_parent(), "Импорт меток", f"Добавлено меток: {count}")
+            self.set_target_layer(dlg.get_selected_layer(), source="dialog")
 
     # ------------------------------------------------------------------ map
     def show_map_window(self):
@@ -733,6 +783,7 @@ class OverlayApp(QObject):
                 "snapshot": asdict(snap),
                 "settings": self.settings,
                 "active_types": sorted(self.active_types),
+                "target_layer": getattr(self, "target_layer", "all"),
                 "service": {
                     "has_pos": self.service.has_pos,
                     "map_x": self.service.map_x,
@@ -843,6 +894,12 @@ class OverlayApp(QObject):
             tray = getattr(self, "tray", None)
             if tray is not None:
                 tray.hide()
+        except Exception:
+            pass
+        try:
+            overlay = getattr(self, "minimap_overlay", None)
+            if overlay is not None:
+                overlay.hide()
         except Exception:
             pass
         try:

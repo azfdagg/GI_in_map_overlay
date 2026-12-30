@@ -1,7 +1,8 @@
 """Очистка скачанных и временных файлов карты перед обновлением.
 
 Удаляет только то, что можно заново получить/построить:
-  * data/full_db.json, data/teyvat_map.jpg, data/map_meta.json — скачанные данные HoYoLAB;
+  * data/full_db.json, data/teyvat_map.jpg, data/map_meta.json,
+    data/underground.json, data/underground/, data/icons/ — скачанные данные HoYoLAB;
   * data/cache/ — кэш SIFT-индекса эталонной карты (пересоздаётся при запуске);
   * data/*.tmp* — недокачанные временные файлы;
   * data/debug/ — диагностические дампы (только с флагом --debug).
@@ -27,8 +28,10 @@ import sys
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(ROOT, "data")
 
-DOWNLOADED_FILES = ("full_db.json", "teyvat_map.jpg", "map_meta.json")
+DOWNLOADED_FILES = ("full_db.json", "teyvat_map.jpg", "map_meta.json", "underground.json")
 CACHE_DIR = "cache"
+UNDERGROUND_DIR = "underground"
+ICONS_DIR = "icons"
 DEBUG_DIR = "debug"
 
 
@@ -58,7 +61,10 @@ def collect_targets(include_debug: bool = False):
         path = os.path.join(DATA_DIR, name)
         if os.path.isfile(path):
             targets.append((path, "скачанные данные карты", os.path.getsize(path)))
-    for sub, desc in ((CACHE_DIR, "кэш SIFT-индекса"), (DEBUG_DIR, "диагностические дампы")):
+    for sub, desc in ((CACHE_DIR, "кэш SIFT-индекса"),
+                      (UNDERGROUND_DIR, "подложки подземных карт"),
+                      (ICONS_DIR, "иконки категорий HoYoLAB"),
+                      (DEBUG_DIR, "диагностические дампы")):
         if sub == DEBUG_DIR and not include_debug:
             continue
         path = os.path.join(DATA_DIR, sub)

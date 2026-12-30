@@ -22,6 +22,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from map_overlay.config import DEFAULT_SETTINGS  # noqa: E402
+from map_overlay.filter import PlayerFilter  # noqa: E402
 from map_overlay.mapdata import MapData  # noqa: E402
 from map_overlay.service import TrackingService  # noqa: E402
 from map_overlay.storage import Storage  # noqa: E402
@@ -61,6 +62,55 @@ def test_arrow():
     print(f"  ложное срабатывание на круг: {'нет (OK)' if good else str(false_pos)}")
     ok += int(good)
     total += 1
+
+    # направление острия стрелки (heading в координатах кадра/карты)
+    base_deg = math.degrees(det.base_heading)
+    heading_errs = []
+    for i, desired in enumerate((0, 35, 90, 160, 250, 355)):
+        frame = np.full((H, W, 3), (105, 118, 86), np.uint8)
+        # cv2 поворачивает спрайт против часовой стрелки на экране => heading
+        # в координатах изображения (y вниз) уменьшается на угол поворота.
+        paste_arrow(frame, sprite, 700, 500, scale=1.0, angle=base_deg - desired)
+        pose = det.detect(frame)
+        if pose is None:
+            err = 180.0
+            extra = "не найдена"
+        else:
+            d = (math.degrees(pose.heading) - desired + 180.0) % 360.0 - 180.0
+            err = abs(d)
+            extra = f"heading={math.degrees(pose.heading):.1f}° conf={pose.confidence:.2f}"
+        good = err <= 12.0
+        heading_errs.append(err)
+        print(f"  направление {desired:3d}° -> ошибка {err:4.1f}° ({extra}) {'OK' if good else 'FAIL'}")
+        ok += int(good)
+        total += 1
+
+    # фильтр: направление стрелки доворачивает скорость и не двигает стоящего
+    flt = PlayerFilter(q=5.0, r=0.55, max_speed=60.0)
+    flt.reset(100.0, 100.0)
+    flt.set_heading(0.0, 1.0)
+    flt.x[2], flt.x[3] = 8.0, 6.0
+    for _ in range(10):
+        flt.predict(1.0 / 6.0)
+    vx, vy = flt.velocity
+    ang = abs(math.atan2(vy, vx))
+    good = ang < 0.20 and flt.position[0] > 108.0
+    print(f"  доворот скорости к стрелке: угол={math.degrees(ang):.1f}° v=({vx:.1f},{vy:.1f}) "
+          f"{'OK' if good else 'FAIL'}")
+    ok += int(good)
+    total += 1
+
+    flt_stop = PlayerFilter()
+    flt_stop.reset(50.0, 60.0)
+    flt_stop.set_heading(1.2, 1.0)
+    for _ in range(15):
+        flt_stop.predict(1.0 / 6.0)
+    still = math.hypot(flt_stop.x[0] - 50.0, flt_stop.x[1] - 60.0)
+    good = still < 1e-6
+    print(f"  стоящая точка не движется по стрелке: смещение={still:.2e} {'OK' if good else 'FAIL'}")
+    ok += int(good)
+    total += 1
+
     print(f"  Итого стрелка: {ok}/{total}")
     return ok, total
 
@@ -135,7 +185,7 @@ def test_ui(mapdata):
 
 
 def test_storage():
-    print("\n=== Хранилище (SQLite, метки, настройки, прогресс) ===")
+    print("\n=== Хранилище (SQLite, legacy-метки, настройки, прогресс) ===")
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         db_path = os.path.join(tmp, "progress.db")
         # совместимость: создаём старую таблицу collected и запись в ней
@@ -316,13 +366,24 @@ def test_service(mapdata, calibrator):
             heading += 1.4
         x += speed_px * dt * math.cos(heading)
         y += speed_px * dt * math.sin(heading)
+        # стрелка направлена по ходу движения
+        paste_deg = math.degrees(svc.arrows.base_heading - heading)
         fr = render_minimap_frame(mapdata.map_bgr, x, y, k_true,
                                   cone_angle=(i * 37.0) % 360.0, arrow_sprite=sprite,
-                                  ui_icons=(i % 2 == 0))
+                                  ui_icons=(i % 2 == 0), arrow_paste_angle=paste_deg)
         s = tick(fr, False)
         errs.append(math.hypot(s.map_x - x, s.map_y - y) * 3.4)
     check("трекинг движения без потерь", s.status == "tracking" and max(errs) < 10.0,
           f"err_mean={np.mean(errs):.1f}м err_max={max(errs):.1f}м status={s.status} conf={s.confidence:.2f}")
+    head = svc.filter.heading
+    head_err = 180.0 if head is None else abs(
+        (math.degrees(head) - math.degrees(heading) + 180.0) % 360.0 - 180.0)
+    vx, vy = svc.filter.velocity
+    vel_err = 180.0 if math.hypot(vx, vy) < 1e-6 else abs(
+        (math.degrees(math.atan2(vy, vx)) - math.degrees(heading) + 180.0) % 360.0 - 180.0)
+    check("направление стрелки учтено в трекинге",
+          head is not None and head_err < 20.0 and vel_err < 25.0,
+          f"heading_err={head_err:.1f}° vel_err={vel_err:.1f}°")
     good_x, good_y = s.map_x, s.map_y
 
     # 4) карта закрыта, но рельеф не совпадает (однотонные кадры) -> uncertain -> lost
@@ -473,7 +534,14 @@ def test_dataset_integrity(mapdata):
     exp_h = int(round(mapdata.meta.total_h * mapdata.meta.scale))
     add("размеры из map_meta совпадают с изображением карты",
         (mapdata.map_w, mapdata.map_h) == (exp_w, exp_h), f"{exp_w}x{exp_h}")
-    print(f"  В базе: {len(points)} точек, {len(cats)} категорий")
+    icons_ok = sum(1 for v in cats.values()
+                   if v.get("icon") and os.path.isfile(os.path.join("data", str(v["icon"]))))
+    add("иконки категорий скачаны в data/icons и прописаны в full_db.json",
+        icons_ok >= 700, f"иконок={icons_ok} из {len(cats)}")
+    import setup_data
+    add("setup_data считает иконки категорий готовыми",
+        setup_data._icons_ok(setup_data.DB_PATH, setup_data.DATA_DIR))
+    print(f"  В базе: {len(points)} точек, {len(cats)} категорий, {icons_ok} иконок")
     return _result(checks, "данные")
 
 
@@ -581,10 +649,14 @@ def test_clean_data():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         data_dir = os.path.join(tmp, "data")
         os.makedirs(os.path.join(data_dir, "cache"))
+        os.makedirs(os.path.join(data_dir, "underground"))
+        os.makedirs(os.path.join(data_dir, "icons"))
         os.makedirs(os.path.join(data_dir, "debug", "diag_1"))
         os.makedirs(os.path.join(data_dir, "upload.tmpdir"))
-        for name in ("full_db.json", "teyvat_map.jpg", "map_meta.json"):
+        for name in ("full_db.json", "teyvat_map.jpg", "map_meta.json", "underground.json"):
             write(os.path.join(data_dir, name), "downloaded")
+        write(os.path.join(data_dir, "underground", "123.png"), "png")
+        write(os.path.join(data_dir, "icons", "3.png"), "png")
         write(os.path.join(data_dir, "cache", "fullmap_sift_1.npz"), "cache")
         write(os.path.join(data_dir, "debug", "diag_1", "frame.png"), "debug")
         write(os.path.join(data_dir, "full_db.json.tmp"), "tmp")
@@ -598,7 +670,8 @@ def test_clean_data():
             clean_data.ROOT, clean_data.DATA_DIR = tmp, data_dir
             targets = clean_data.collect_targets(include_debug=False)
             rels = {os.path.relpath(p, data_dir).replace("\\", "/") for p, _d, _s in targets}
-            expected = {"full_db.json", "teyvat_map.jpg", "map_meta.json", "cache",
+            expected = {"full_db.json", "teyvat_map.jpg", "map_meta.json",
+                        "underground.json", "underground", "icons", "cache",
                         "full_db.json.tmp", "teyvat_map.jpg.tmp.jpg", "upload.tmpdir"}
             add("в очистку попадают только скачанные данные, кэш и *.tmp*", rels == expected,
                 f"{sorted(rels)}")
@@ -613,7 +686,10 @@ def test_clean_data():
                 not os.path.exists(os.path.join(data_dir, "cache"))
                 and not os.path.exists(os.path.join(data_dir, "full_db.json"))
                 and not os.path.exists(os.path.join(data_dir, "map_meta.json"))
-                and not os.path.exists(os.path.join(data_dir, "teyvat_map.jpg")))
+                and not os.path.exists(os.path.join(data_dir, "teyvat_map.jpg"))
+                and not os.path.exists(os.path.join(data_dir, "underground.json"))
+                and not os.path.exists(os.path.join(data_dir, "underground"))
+                and not os.path.exists(os.path.join(data_dir, "icons")))
             add("временные файлы и папки удалены",
                 not os.path.exists(os.path.join(data_dir, "full_db.json.tmp"))
                 and not os.path.exists(os.path.join(data_dir, "teyvat_map.jpg.tmp.jpg"))
@@ -704,8 +780,12 @@ def test_ui_categories(mapdata):
         and groups["Окулы"].checkState(0) == Qt.CheckState.Unchecked)
 
     dlg = FilterDialog(cats, {2, 4})
-    add("FilterDialog использует ту же панель категорий",
-        isinstance(dlg.panel, CategoryFilterPanel) and dlg.get_selected_types() == {2, 4})
+    add("FilterDialog использует ту же панель категорий + слой целей",
+        isinstance(dlg.panel, CategoryFilterPanel) and dlg.get_selected_types() == {2, 4}
+        and dlg.get_selected_layer() == "all")
+    dlg.panel.set_layer("underground")
+    add("FilterDialog возвращает выбранный слой целей",
+        dlg.get_selected_layer() == "underground")
     dlg.deleteLater()
     panel.deleteLater()
 
@@ -758,9 +838,11 @@ def test_ui_categories(mapdata):
             self.service = StubService()
             self.points_db = StubPoints()
             self.active_types = {1, 3}
+            self.target_layer = "all"
             self.group_colors = [(255, 196, 61), (86, 204, 242), (126, 231, 135)]
             self.map_win = None
             self.type_calls = []
+            self.layer_calls = []
             self.rebuild_filtered()
 
         def rebuild_filtered(self):
@@ -779,6 +861,13 @@ def test_ui_categories(mapdata):
                 self.map_win.on_active_types_changed()
             return True
 
+        def set_target_layer(self, layer, source="ui"):
+            self.target_layer = layer
+            self.layer_calls.append((source, layer))
+            if self.map_win is not None:
+                self.map_win.on_target_layer_changed()
+            return True
+
         def undo_last_collect(self):
             pass
 
@@ -788,25 +877,47 @@ def test_ui_categories(mapdata):
     try:
         add("окно карты закреплено поверх остальных (WindowStaysOnTopHint)",
             bool(win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
-        add("в окне две вкладки, вторая — категории HoYoLAB",
-            win.tabs.count() == 2 and win.tabs.tabText(1) == "Точки HoYoLAB (2)")
+        add("вкладки: HoYoLAB-метки первой, «Поиск» второй",
+            win.tabs.count() == 2 and win.tabs.tabText(0) == "Точки HoYoLAB (2)"
+            and win.tabs.tabText(1) == "Поиск")
         panel2 = win.category_panel
         panel2.items_map[2].setCheckState(0, Qt.CheckState.Checked)
         _flush_events(qt_app)
         add("галочка во вкладке -> active_types, filtered_idx, заголовок вкладки",
             ctrl.active_types == {1, 2, 3} and ctrl.filtered_idx.tolist() == [0, 1, 2]
-            and win.tabs.tabText(1) == "Точки HoYoLAB (3)")
+            and win.tabs.tabText(0) == "Точки HoYoLAB (3)")
         ctrl.set_active_types({4}, source="dialog")
         add("изменение из диалога синхронизирует дерево и карту",
-            panel2.get_selected_types() == {4} and win.tabs.tabText(1) == "Точки HoYoLAB (1)"
+            panel2.get_selected_types() == {4} and win.tabs.tabText(0) == "Точки HoYoLAB (1)"
             and ctrl.filtered_idx.tolist() == [3])
         win.show_on_categories()
         _flush_events(qt_app, 0.05)
         pix = win.canvas.grab()
         add("show_on_categories(): окно видно, вкладка категорий, холст рисуется",
-            win.isVisible() and win.tabs.currentIndex() == 1 and not pix.isNull())
+            win.isVisible() and win.tabs.currentIndex() == 0 and not pix.isNull())
         win.chk_points.setChecked(False)
         add("чекбокс скрывает точки на холсте", win.canvas.show_hoyolab is False)
+        win.chk_points.setChecked(True)
+        win.chk_hidden.setChecked(True)
+        add("переключатель «Скрытые метки» включает показ скрытых и сохраняется",
+            win.canvas.show_hidden is True
+            and ctrl.storage.data.get("show_hidden") is True)
+        win.chk_hidden.setChecked(False)
+        add("выключение «Скрытых меток» скрывает собранные метки",
+            win.canvas.show_hidden is False
+            and ctrl.storage.data.get("show_hidden") is False)
+        add("пользовательский модуль «мои метки» убран из UI карты",
+            not hasattr(win, "marks_list") and not hasattr(win, "btn_add_mark")
+            and not hasattr(app_module.OverlayApp, "add_mark_at"))
+        panel2.set_layer("surface", emit=True)
+        _flush_events(qt_app)
+        add("слой целей на вкладке -> контроллер (target_layer)",
+            ctrl.target_layer == "surface" and ctrl.layer_calls[-1][1] == "surface")
+        ctrl.target_layer = "all"
+        win.on_target_layer_changed()
+        _flush_events(qt_app)
+        add("синхронизация слоя из контроллера обновляет панель",
+            panel2.get_selected_layer() == "all")
         win.hide()
         add("скрытие окна возобновляет трекер", ctrl.service.paused is False)
     finally:
@@ -815,9 +926,17 @@ def test_ui_categories(mapdata):
         _flush_events(qt_app, 0.02)
 
     # --- сохранение выбора: OverlayApp.set_active_types / filters.json ---
+    class FakeCanvas:
+        def __init__(self):
+            self.updates = 0
+
+        def update(self):
+            self.updates += 1
+
     class FakeMapWin:
         def __init__(self):
             self.updates = 0
+            self.canvas = FakeCanvas()
 
         def on_active_types_changed(self):
             self.updates += 1
@@ -828,14 +947,22 @@ def test_ui_categories(mapdata):
         _save_filters = app_module.OverlayApp._save_filters
         _load_filters = app_module.OverlayApp._load_filters
         rebuild_filtered = app_module.OverlayApp.rebuild_filtered
+        restore_collected = app_module.OverlayApp.restore_collected
 
         def __init__(self, active, collected=()):
             self.active_types = set(active)
+            self.collected = set(collected)
+            self.last_collected_id = None
             self.points_db = SimpleNamespace(
                 label_ids=np.array([17, 17, 18, 18, 29], dtype=np.int64),
                 ids=np.array([1, 2, 3, 4, 5], dtype=np.int64),
+                names=["Сундук 1", "Сундук 2", "Сундук 3", "Сундук 4", "Сундук 5"],
+                index_by_id={1: 0, 2: 1, 3: 2, 4: 3, 5: 4},
             )
-            self.storage = SimpleNamespace(get_active_collected_ids=lambda: set(collected))
+            self.storage = SimpleNamespace(
+                get_active_collected_ids=lambda: set(self.collected),
+                remove_collected=lambda pid: self.collected.discard(int(pid)),
+            )
             self.map_win = FakeMapWin()
             self.hud = object()
             self.service = SimpleNamespace(get_snapshot=lambda: None)
@@ -855,6 +982,19 @@ def test_ui_categories(mapdata):
             h.rebuild_filtered()
             add("rebuild_filtered исключает собранные точки",
                 h.filtered_idx.tolist() == [0, 2, 3], f"{h.filtered_idx.tolist()}")
+            h.last_collected_id = 2
+            restored = app_module.OverlayApp.restore_collected(h, 2)
+            add("restore_collected снимает сбор и возвращает метку на карту",
+                restored and 2 not in h.collected
+                and h.filtered_idx.tolist() == [0, 1, 2, 3]
+                and h.last_collected_id is None
+                and h.map_win.canvas.updates == 1 and "возвращена" in h._app_notice,
+                f"notice={h._app_notice!r}")
+            h.collected.add(2)
+            h.rebuild_filtered()
+            add("restore_collected(неизвестный id) не падает",
+                app_module.OverlayApp.restore_collected(h, "abc") is False
+                and h.filtered_idx.tolist() == [0, 2, 3])
             changed = app_module.OverlayApp.set_active_types(h, [17])
             with open(filters_path, "r", encoding="utf-8") as f:
                 saved = json.load(f)
@@ -873,6 +1013,391 @@ def test_ui_categories(mapdata):
         finally:
             app_module.FILTERS_FILE = old_filters
     return _result(checks, "UI категорий")
+
+
+def test_underground(mapdata):
+    print("\n=== Подземные карты HoYoLAB, переключатель и слой целей ===")
+    qt_app = _get_qt_app()
+    import app as app_module
+    import setup_data
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtTest import QTest
+    from map_overlay.points import GROUP_PALETTE, PointDatabase
+    from map_overlay.ui.map_window import MapWindow
+    from map_overlay.underground import UndergroundData
+
+    checks = []
+
+    def add(name, good, extra=""):
+        checks.append((name, bool(good), extra))
+        print(f"  {name:62s} {'OK' if good else 'FAIL'} {extra}")
+
+    ud = UndergroundData("data")
+    add("группы и этажи подземных карт загружены",
+        len(ud.groups) >= 150 and len(ud.floors_by_id) >= 250,
+        f"групп={len(ud.groups)} этажей={len(ud.floors_by_id)}")
+    add("у всех этажей есть bbox и скачанные подложки",
+        len(ud.groups_with_images()) == len(ud.groups)
+        and all(f.rx > f.lx and f.ry > f.ly and os.path.isfile(f.image_path)
+                for f in ud.floors_by_id.values()))
+    add("setup_data считает подземные данные готовыми",
+        setup_data._underground_ok(setup_data.UNDERGROUND_PATH, setup_data.UNDERGROUND_DIR))
+
+    pd = PointDatabase(mapdata, "data")
+    ug = np.asarray(pd.underground, dtype=bool)
+    chest = pd.label_ids == 17
+    add("точки разделены на надземные и подземные",
+        int(ug.sum()) > 5000 and int((chest & ug).sum()) > 0
+        and int((chest & ~ug).sum()) > 0,
+        f"подземных={int(ug.sum())}, сундуков подз./наз.="
+        f"{int((chest & ug).sum())}/{int((chest & ~ug).sum())}")
+    add("подземные точки привязаны к этажу/группе",
+        all(int(pd.floor_id[i]) in ud.floors_by_id and int(pd.group_id[i]) in ud.groups_by_id
+            for i in np.nonzero(ug)[0][:500]))
+    add("группы входов/ТП связаны с поверхностными точками",
+        any(pd.groups_for_index(int(i)) for i in np.nonzero(pd.label_ids == 3)[0]))
+    icon_count = len(getattr(pd, "label_icons", {}) or {})
+    icon3 = pd.icon_for_label(3)
+    add("PointDatabase привязал иконки категорий к точкам",
+        icon_count >= 700 and bool(icon3) and os.path.isfile(icon3),
+        f"иконок={icon_count}")
+
+    # --- фильтр слоя целей в OverlayApp (сундуки: надземные / подземные) ---
+    class Store:
+        def __init__(self):
+            self.data = {}
+
+        def get_active_collected_ids(self):
+            return set()
+
+        def get_setting(self, key, default=None):
+            return self.data.get(key, default)
+
+        def set_setting(self, key, value):
+            self.data[key] = value
+
+    class LayerHarness:
+        TARGET_LAYERS = app_module.OverlayApp.TARGET_LAYERS
+        _load_target_layer = app_module.OverlayApp._load_target_layer
+        rebuild_filtered = app_module.OverlayApp.rebuild_filtered
+        set_target_layer = app_module.OverlayApp.set_target_layer
+
+        def __init__(self):
+            self.storage = Store()
+            self.points_db = pd
+            self.active_types = {17}
+            self.target_layer = self._load_target_layer()
+            self.service = SimpleNamespace(get_snapshot=lambda: None)
+            self.hud = object()
+            self.hud_updates = 0
+            self.map_updates = 0
+            self.notice = ""
+            self.map_win = SimpleNamespace(
+                on_target_layer_changed=lambda: setattr(self, "map_updates", self.map_updates + 1)
+            )
+            self.rebuild_filtered()
+
+        def _set_app_notice(self, text, seconds=3.0):
+            self.notice = text
+            return text
+
+        def _update_hud(self, snap, refresh_targets=False):
+            self.hud_updates += 1
+
+    lh = LayerHarness()
+    all_idx = lh.filtered_idx.copy()
+    ok_all = len(all_idx) > 0 and ug[all_idx].any() and (~ug[all_idx]).any()
+    changed = lh.set_target_layer("surface", source="dialog")
+    surf_idx = lh.filtered_idx.copy()
+    add("слой «только надземные» оставляет лишь наземные сундуки",
+        ok_all and changed and len(surf_idx) > 0 and not ug[surf_idx].any()
+        and lh.storage.get_setting("target_layer") == "surface"
+        and lh.map_updates == 1 and lh.hud_updates == 1 and "Слой целей" in lh.notice,
+        f"всего={len(all_idx)} наземных={len(surf_idx)}")
+    lh.set_target_layer("underground", source="dialog")
+    ug_idx = lh.filtered_idx.copy()
+    add("слой «только подземные» оставляет подземные, сумма совпадает",
+        len(ug_idx) > 0 and bool(ug[ug_idx].all())
+        and len(surf_idx) + len(ug_idx) == len(all_idx)
+        and lh._load_target_layer() == "underground",
+        f"подземных={len(ug_idx)}")
+
+    # --- UI карты: кнопка-переключатель, панель, этажи, входы ---
+    class Svc:
+        def __init__(self):
+            self.paused = None
+
+        def get_snapshot(self):
+            return SimpleNamespace(has_position=False, map_x=0.0, map_y=0.0,
+                                   status="no_window", detail="", notice="", fps=0.0,
+                                   k=0.33, confidence=0.0, using_fallback=False,
+                                   window_found=False)
+
+        def set_paused(self, value):
+            self.paused = bool(value)
+
+    class Ctl:
+        def __init__(self):
+            self.mapdata = mapdata
+            self.points_db = pd
+            self.service = Svc()
+            self.storage = Store()
+            self.active_types = {17, 44, 45, 46}
+            self.target_layer = "all"
+            self.collected_ids = set()
+            self.group_colors = GROUP_PALETTE
+            self.map_win = None
+            self.hud = None
+            self.filtered_idx = np.nonzero(np.isin(
+                pd.label_ids, np.fromiter(self.active_types, dtype=np.int64)))[0]
+
+        def restore_collected(self, point_id):
+            pid = int(point_id)
+            self.collected_ids.discard(pid)
+            idx = np.nonzero(np.isin(
+                pd.label_ids, np.fromiter(self.active_types, dtype=np.int64)))[0]
+            if self.collected_ids:
+                idx = idx[~np.isin(pd.ids[idx], np.fromiter(
+                    self.collected_ids, dtype=np.int64))]
+            if self.target_layer == "surface":
+                idx = idx[~ug[idx]]
+            elif self.target_layer == "underground":
+                idx = idx[ug[idx]]
+            self.filtered_idx = idx
+            return True
+
+        def set_player_position_from_map(self, mx, my):
+            pass
+
+        def undo_last_collect(self):
+            pass
+
+        def set_active_types(self, types):
+            self.active_types = set(types)
+
+        def set_target_layer(self, layer, source="ui"):
+            self.target_layer = layer
+            idx = np.nonzero(np.isin(
+                pd.label_ids, np.fromiter(self.active_types, dtype=np.int64)))[0]
+            if layer == "surface":
+                idx = idx[~ug[idx]]
+            elif layer == "underground":
+                idx = idx[ug[idx]]
+            self.filtered_idx = idx
+            return True
+
+        def hide_map_window(self):
+            self.map_win.hide()
+
+        def on_map_window_shown(self):
+            pass
+
+        def on_map_window_hidden(self):
+            pass
+
+    ctrl = Ctl()
+    win = MapWindow(ctrl)
+    ctrl.map_win = win
+    win.resize(1320, 820)
+    win.show()
+    _flush_events(qt_app, 0.05)
+    try:
+        canvas = win.canvas
+        bar = canvas.underground_bar
+        add("переключатель подземных карт доступен и заполнен локациями",
+            bar.btn_toggle.isEnabled() and bar.list_groups.count() == len(ud.groups),
+            f"локаций={bar.list_groups.count()}")
+        bar.search_edit.setText("заброшенная железнодорожная")
+        _flush_events(qt_app, 0.02)
+        visible_rows = [r for r in range(bar.list_groups.count())
+                        if not bar.list_groups.item(r).isHidden()]
+        add("список подземных локаций фильтруется поиском",
+            0 < len(visible_rows) < len(ud.groups),
+            f"найдено={len(visible_rows)}")
+        bar.search_edit.setText("")
+        _flush_events(qt_app, 0.02)
+        add("иконки показываются в дереве категорий и в поиске",
+            not win.category_panel.items_map[17].icon(0).isNull()
+            and not win.category_panel.items_map[3].icon(0).isNull()
+            and canvas._icon_for_label(17) is not None)
+
+        sa, sb = canvas.visible_point_layers()
+        add("на наземной карте подземные точки скрыты",
+            len(sa) + len(sb) > 0 and not ug[sa].any() and not ug[sb].any(),
+            f"цели={len(sa)} базовые={len(sb)}")
+
+        # группа/этаж с выбранными целями (сундуками)
+        best = None
+        for g in ud.groups:
+            for f in g.floors:
+                cnt = sum(1 for pid in f.point_ids
+                          if pid in pd.index_by_id
+                          and int(pd.label_ids[pd.index_by_id[pid]]) in ctrl.active_types)
+                if cnt and (best is None or cnt > best[0]):
+                    best = (cnt, g, f)
+        ok = False
+        if best is not None:
+            _, g, f = best
+            ok = canvas.set_underground_group(g.id, f.id)
+            _flush_events(qt_app, 0.03)
+        add("включение подземной карты: группа, этаж, кнопка-переключатель и полоска этажей",
+            ok and canvas.underground_enabled and canvas.active_group_id == g.id
+            and canvas.active_floor_id == f.id and bar.btn_toggle.isChecked()
+            and not bar.panel.isVisible() and bar.strip.isVisible()
+            and f.id in bar._floor_buttons,
+            f"группа={g.id if best else None} этаж={f.id if best else None}")
+        pm = canvas._overlay_pixmap(canvas._active_floor())
+        add("подложка этажа загружается как QPixmap",
+            pm is not None and not pm.isNull() and pm.width() > 0 and pm.height() > 0,
+            f"{None if pm is None else (pm.width(), pm.height())}")
+
+        fa, fb = canvas.visible_point_layers()
+        floor_ids = set(f.point_ids)
+        ent_ids = set(f.entrance_ids)
+        add("на этаже видны выбранные цели именно этого этажа",
+            len(fa) > 0 and all(int(pd.ids[i]) in floor_ids and ug[i] for i in fa),
+            f"целей={len(fa)} базовых={len(fb)}")
+        add("базовые значки и входы этажа не дублируют цели",
+            all(int(pd.ids[i]) in (floor_ids | ent_ids) for i in fb)
+            and not set(fa.tolist()) & set(fb.tolist()))
+        pix = canvas.grab()
+        add("холст подземного этажа рисуется", not pix.isNull()
+            and pix.width() == canvas.width() and pix.height() == canvas.height())
+
+        multi = next((g for g in ud.groups if len(g.floors) >= 2
+                      and any(pid in pd.index_by_id for f2 in g.floors for pid in f2.point_ids)),
+                     None)
+        if multi is not None:
+            f0, f1 = multi.floors[0], multi.floors[1]
+            okg = canvas.set_underground_group(multi.id, f0.id)
+            okf = canvas.set_active_floor(f1.id)
+            _flush_events(qt_app, 0.02)
+            bg = canvas.background_floors(canvas._active_floor())
+            add("переключение этажей внутри подземной локации",
+                okg and okf and canvas.active_floor_id == f1.id
+                and bar._floor_buttons[f1.id].isChecked()
+                and abs(canvas.center.x() - mapdata.hoyolab_to_map(
+                    (f1.lx + f1.rx) * 0.5, (f1.ly + f1.ry) * 0.5)[0]) < 2.0
+                and len(bg) >= 1 and bg[0].id != f1.id)
+        else:
+            add("есть группа с несколькими этажами", False)
+
+        ug_chest = next(i for i in np.nonzero(ug & (pd.label_ids == 17))[0]
+                        if int(pd.floor_id[i]) in ud.floors_by_id)
+        canvas.set_underground_enabled(False)
+        opened = canvas.open_underground_for_point(int(ug_chest))
+        _flush_events(qt_app, 0.02)
+        add("переход к подземной цели из поиска открывает её этаж",
+            opened and canvas.underground_enabled
+            and canvas.active_floor_id == int(pd.floor_id[ug_chest])
+            and int(pd.floor_id[ug_chest]) in bar._floor_buttons
+            and bar._floor_buttons[int(pd.floor_id[ug_chest])].isChecked())
+
+        canvas.set_underground_enabled(False)
+        tp_idx = next(int(i) for i in np.nonzero(pd.label_ids == 3)[0]
+                      if pd.groups_for_index(int(i)))
+        canvas.set_mode("normal")
+        canvas.set_context_point(tp_idx, auto_open=False)
+        _flush_events(qt_app, 0.02)
+        btn = canvas.btn_underground_ctx
+        ctx_gid = canvas._context_group_id
+        add("у выбранной точки ТП есть кнопка перехода к подземной карте",
+            btn.isVisible() and ctx_gid in pd.groups_for_index(tp_idx)
+            and "Подземная карта" in btn.text())
+        canvas.set_mode("pick")
+        hidden_pick = not btn.isVisible()
+        canvas.set_mode("normal")
+        shown_normal = btn.isVisible()
+        add("в режиме «Указать мою позицию» кнопка не перекрывает подсказку",
+            hidden_pick and shown_normal)
+        btn.click()
+        _flush_events(qt_app, 0.03)
+        add("кнопка у ТП открывает связанную подземную локацию",
+            canvas.underground_enabled and canvas.active_group_id == ctx_gid
+            and not btn.isVisible() and bar.btn_toggle.isChecked())
+
+        # Официальное поведение: выбор входа/подземной метки сам открывает слой.
+        canvas.set_underground_enabled(False)
+        canvas.set_context_point(tp_idx)
+        _flush_events(qt_app, 0.03)
+        add("выбор входа автоматически открывает подземную локацию",
+            canvas.underground_enabled and canvas.active_group_id == ctx_gid
+            and not btn.isVisible())
+        canvas.set_underground_enabled(False)
+        canvas.set_context_point(int(ug_chest))
+        _flush_events(qt_app, 0.03)
+        add("выбор подземной метки автоматически открывает её этаж",
+            canvas.underground_enabled
+            and canvas.active_floor_id == int(pd.floor_id[ug_chest]))
+
+        # Переключатель режима «обычная / многоуровневая».
+        canvas.set_underground_enabled(False)
+        canvas.set_multi_level(False)
+        _flush_events(qt_app, 0.02)
+        bar.btn_toggle.click()
+        _flush_events(qt_app, 0.03)
+        add("режим «Многоуровневая карта» включает слой и сохраняется",
+            canvas.multi_level_mode and canvas.underground_enabled
+            and bar.chk_multi.isChecked()
+            and ctrl.storage.get_setting("multi_level") is True)
+        sl0, sb0 = canvas.visible_point_layers()
+        add("в многоуровневом режиме подземные цели видны на обзоре",
+            canvas.active_floor_id is None and len(sl0) > 0 and bool(ug[sl0].any()))
+        bar.btn_toggle.click()
+        _flush_events(qt_app, 0.03)
+        add("выключение переключателя возвращает обычную наземную карту",
+            not canvas.underground_enabled and not canvas.multi_level_mode
+            and not bar.btn_toggle.isChecked() and not bar.panel.isVisible()
+            and not bar.strip.isVisible()
+            and bar.chk_multi.isChecked() is False
+            and ctrl.storage.get_setting("multi_level") is False)
+        sa2, sb2 = canvas.visible_point_layers()
+        add("после выключения подземные точки снова скрыты на земле",
+            not ug[sa2].any() and not ug[sb2].any())
+
+        # --- «Скрытые метки»: полупрозрачный показ и возврат метки кликом -------
+        surface_chest = next(int(i) for i in np.nonzero(~ug & (pd.label_ids == 17))[0])
+        hidden_pid = int(pd.ids[surface_chest])
+        ctrl.collected_ids.add(hidden_pid)
+        ctrl.filtered_idx = ctrl.filtered_idx[ctrl.filtered_idx != surface_chest]
+        canvas.set_underground_enabled(False)
+        win.chk_hidden.setChecked(True)
+        _flush_events(qt_app, 0.02)
+        hid_idx = canvas.hidden_point_indices()
+        act_idx, base_idx = canvas.visible_point_layers()
+        add("«Скрытые метки» показывают собранную точку отдельным слоем",
+            canvas.show_hidden and surface_chest in set(hid_idx.tolist())
+            and surface_chest not in set(act_idx.tolist())
+            and surface_chest not in set(base_idx.tolist()))
+        canvas.center_on(float(pd.px[surface_chest]), float(pd.py[surface_chest]),
+                         scale=1.0)
+        _flush_events(qt_app, 0.02)
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton,
+                         pos=QPoint(canvas.width() // 2, canvas.height() // 2))
+        _flush_events(qt_app, 0.02)
+        add("клик по скрытой метке снимает отметку сбора и возвращает метку",
+            hidden_pid not in ctrl.collected_ids
+            and surface_chest in set(ctrl.filtered_idx.tolist())
+            and not canvas._is_collected(surface_chest))
+        win.chk_hidden.setChecked(False)
+        _flush_events(qt_app, 0.02)
+
+        win.category_panel.set_layer("underground", emit=True)
+        _flush_events(qt_app, 0.02)
+        add("панель категорий переключает слой целей на подземный",
+            ctrl.target_layer == "underground"
+            and len(ctrl.filtered_idx) > 0 and bool(ug[ctrl.filtered_idx].all())
+            and win.category_panel.get_selected_layer() == "underground")
+        win.category_panel.set_layer("surface", emit=True)
+        _flush_events(qt_app, 0.02)
+        add("панель категорий переключает слой целей на надземный",
+            ctrl.target_layer == "surface"
+            and len(ctrl.filtered_idx) > 0 and not ug[ctrl.filtered_idx].any())
+    finally:
+        win.hide()
+        win.deleteLater()
+        _flush_events(qt_app, 0.02)
+    return _result(checks, "подземные карты")
 
 
 def test_targets_and_shapes(mapdata):
@@ -1081,6 +1606,79 @@ def test_targets_and_shapes(mapdata):
     return _result(checks, "цели и фигуры")
 
 
+def test_city_scale(mapdata):
+    print("\n=== Городской масштаб миникарты и автоматический пересчёт ===")
+    checks = []
+
+    def add(name, good, extra=""):
+        checks.append((name, bool(good), extra))
+        print(f"  {name:56s} {'OK' if good else 'FAIL'} {extra}")
+
+    sprite = cv2.imread("data/icon_arrow.png", cv2.IMREAD_COLOR)
+
+    # синтетика: k резко уменьшился (вход в город), сервис должен сам перетюнить
+    svc = TrackingService(copy.deepcopy(DEFAULT_SETTINGS), mapdata)
+    svc.window = FakeWindow()
+    svc.grabber = FakeGrabber()
+    svc.ui = FakeUi()
+    x, y = 2694.75, 1821.25  # Мондштадт
+    svc.has_pos = True
+    svc.map_x, svc.map_y = x, y
+    svc._good_x, svc._good_y = x, y
+    svc.filter.reset(x, y)
+    svc.k = 0.33
+    svc._last_track_t = 0.0
+    svc.grabber.frame = render_minimap_frame(
+        mapdata.map_bgr, x, y, 0.135, cone_angle=40.0, arrow_sprite=sprite, ui_icons=True
+    )
+    svc.ui.map_open = False
+    for _ in range(3):
+        svc._tick()
+    s = svc.get_snapshot()
+    err = math.hypot(s.map_x - x, s.map_y - y) * mapdata.meters_per_px
+    good = (s.status == "tracking" and abs(s.k - 0.135) <= 0.025
+            and err < 8.0 and "Масштаб" in s.notice)
+    add("синтетика: k=0.33 -> 0.135 без открытия карты", good,
+        f"k={s.k:.2f} status={s.status} err={err:.1f}м notice={s.notice!r}")
+
+    # реальные дампы из городов (Ли Юэ и Мондштадт): k≈0.135, много иконок
+    for name in ("diag_20261226_145318", "diag_20261226_145357"):
+        fpath = os.path.join("data", "debug", name, "frame.png")
+        rpath = os.path.join("data", "debug", name, "report.json")
+        if not (os.path.exists(fpath) and os.path.exists(rpath)):
+            print(f"  {name}: дамп не найден — проверка пропущена")
+            continue
+        with open(rpath, "r", encoding="utf-8") as f:
+            snap = json.load(f)["snapshot"]
+        px, py = float(snap["map_x"]), float(snap["map_y"])
+        frame = cv2.imread(fpath, cv2.IMREAD_COLOR)
+        svc = TrackingService(copy.deepcopy(DEFAULT_SETTINGS), mapdata)
+        svc.window = FakeWindow()
+        svc.grabber = FakeGrabber()
+        svc.ui = FakeUi()
+        svc.has_pos = True
+        svc.map_x, svc.map_y = px, py
+        svc._good_x, svc._good_y = px, py
+        svc.filter.reset(px, py)
+        svc.k = 0.18  # прежняя нижняя граница, на которой трекинг застревал
+        svc._last_track_t = 0.0
+        svc.grabber.frame = frame
+        svc.ui.map_open = False
+        for _ in range(3):
+            svc._tick()
+        s = svc.get_snapshot()
+        pos_err = math.hypot(s.map_x - px, s.map_y - py)
+        good = (s.status == "tracking" and 0.11 <= s.k <= 0.16
+                and s.confidence >= 0.40 and pos_err <= 8.0
+                and svc.filter.heading is not None)
+        hd = math.degrees(svc.filter.heading) if svc.filter.heading is not None else 999.0
+        add(f"реальный дамп {name}: масштаб города и иконки", good,
+            f"k={s.k:.2f} status={s.status} conf={s.confidence:.2f} "
+            f"pos_err={pos_err:.1f}px heading={hd:.0f}°")
+
+    return _result(checks, "городской масштаб")
+
+
 def main():
     mapdata = MapData("data")
     ok1, n1 = test_arrow()
@@ -1095,8 +1693,10 @@ def main():
     ok8, n8 = test_clean_data()
     ok9, n9 = test_ui_categories(mapdata)
     ok10, n10 = test_targets_and_shapes(mapdata)
-    parts = (ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10)
-    counts = (n1, n2, n3, n4, n5, n6, n7, n8, n9, n10)
+    ok11, n11 = test_city_scale(mapdata)
+    ok12, n12 = test_underground(mapdata)
+    parts = (ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10, ok11, ok12)
+    counts = (n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12)
     total_ok, total = sum(parts), sum(counts)
     print(f"\nИТОГ: {total_ok}/{total}")
     return 0 if total_ok == total else 1

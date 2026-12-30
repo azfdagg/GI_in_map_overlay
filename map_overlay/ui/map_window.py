@@ -1,32 +1,29 @@
 import ctypes
 import ctypes.wintypes as wt
 import math
-import os
 import sys
+from collections import OrderedDict
 from typing import List, Optional, Tuple
 
 import numpy as np
-from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt
+from PyQt6.QtCore import QPointF, QRectF, QSize, Qt
 from PyQt6.QtGui import (
-    QBrush, QColor, QKeyEvent, QPainter, QPainterPath, QPen, QPixmap,
+    QColor, QIcon, QKeyEvent, QPainter, QPainterPath, QPen, QPixmap,
 )
 from PyQt6.QtWidgets import (
-    QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMenu, QMessageBox, QPushButton, QTabWidget, QVBoxLayout,
-    QWidget,
+    QApplication, QCheckBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QMenu, QPushButton, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from ..points import base_map_type_ids
 from ..shapes import shape_glyph
-from ..storage import Mark
 from .category_panel import CategoryFilterPanel
-from .dialogs import MarkEditDialog
 from .markers import draw_marker
 from .theme import WINDOW_QSS
+from .underground_bar import UndergroundBar, make_layers_icon
 
 MIN_SCALE = 0.10
 MAX_SCALE = 5.0
-MARK_COLOR_DEFAULT = "#ffb340"
 
 if sys.platform == "win32":
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -83,10 +80,11 @@ def _force_window_foreground(widget: QWidget):
 
 
 class MapCanvas(QWidget):
-    """Интерактивная карта: панорама/зум, точки HoYoLAB, пользовательские метки."""
+    """Интерактивная карта: панорама/зум, точки и подземные слои HoYoLAB."""
 
     MAX_POINTS_DRAWN = 700
     MAX_BASE_POINTS_DRAWN = 900
+    MAX_OVERLAY_CACHE = 6
 
     def __init__(self, controller, window: "MapWindow"):
         super().__init__(window)
@@ -97,25 +95,82 @@ class MapCanvas(QWidget):
 
         self.scale = 0.14
         self.center = QPointF(self.mapdata.map_w * 0.5, self.mapdata.map_h * 0.5)
-        self.marks: List[Mark] = []
-        self.hidden_layers: set = set()
-        self.selected_mark_id: Optional[int] = None
         self.highlight_point: Optional[Tuple[float, float]] = None
-        self.mode = "normal"  # normal | add | pick
+        self.selected_point_idx: Optional[int] = None
+        self.mode = "normal"  # normal | pick
         self.show_hoyolab = True
+
+        # Подземные карты HoYoLAB
+        self.underground_data = getattr(controller.points_db, "underground_data", None)
+        self.underground_enabled = False
+        self.multi_level_mode = False
+        self.active_group_id: Optional[int] = None
+        self.active_floor_id: Optional[int] = None
+        self._context_group_id: Optional[int] = None
+        self._overlay_cache: "OrderedDict[int, QPixmap]" = OrderedDict()
+        self._icon_cache = {}
+        self._surface_view: Optional[Tuple[float, float, float]] = None
+
+        # Скрытые (собранные) метки: показываются полупрозрачными, клик возвращает метку.
+        self.show_hidden = bool(self._stored_setting("show_hidden", False))
+        self.multi_level_mode = bool(self._stored_setting("multi_level", False))
 
         self._panning = False
         self._pan_last: Optional[QPointF] = None
-        self._drag_mark_id: Optional[int] = None
-        self._drag_pos: Optional[Tuple[float, float]] = None
-        self._drag_moved = False
-        self._drawn_marks: dict = {}
         self._hover_point_idx: Optional[int] = None
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setMinimumSize(640, 480)
+
+        # Плавающий переключатель подземных карт (справа по центру холста)
+        self.underground_bar = UndergroundBar(self)
+        self.underground_bar.toggle_requested.connect(self._on_underground_toggle)
+        self.underground_bar.group_selected.connect(self._on_bar_group_selected)
+        self.underground_bar.floor_selected.connect(self._on_bar_floor_selected)
+        self.underground_bar.multi_level_toggled.connect(self._on_bar_multi_toggled)
+        self.underground_bar.surface_requested.connect(self._on_bar_surface_clicked)
+        self._populate_underground_groups()
+        self.underground_bar.set_multi_level(self.multi_level_mode)
+
+        # Кнопка «Подземная карта: …» сверху по центру при выборе ТП/входа
+        self.btn_underground_ctx = QPushButton(self)
+        self.btn_underground_ctx.setIcon(make_layers_icon(18))
+        self.btn_underground_ctx.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_underground_ctx.setStyleSheet(
+            "QPushButton {"
+            "  background: rgba(13, 17, 23, 235);"
+            "  color: #e6edf3;"
+            "  border: 1px solid rgba(77, 184, 255, 120);"
+            "  border-radius: 16px;"
+            "  padding: 7px 14px;"
+            "  font-size: 12px;"
+            "}"
+            "QPushButton:hover { background: #1f6feb; border-color: #7cc4ff; }"
+        )
+        self.btn_underground_ctx.clicked.connect(self.open_underground_for_context)
+        self.btn_underground_ctx.hide()
+
+    def _stored_setting(self, key: str, default=None):
+        storage = getattr(self.app, "storage", None)
+        getter = getattr(storage, "get_setting", None)
+        if not callable(getter):
+            return default
+        try:
+            return getter(key, default)
+        except Exception:
+            return default
+
+    def _store_setting(self, key: str, value):
+        storage = getattr(self.app, "storage", None)
+        setter = getattr(storage, "set_setting", None)
+        if not callable(setter):
+            return
+        try:
+            setter(key, value)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------- geometry
     @property
@@ -173,30 +228,493 @@ class MapCanvas(QWidget):
         self.win.on_zoom_changed(self.scale)
         self.update()
 
-    # --------------------------------------------------------------- data
-    def set_marks(self, marks: List[Mark]):
-        self.marks = list(marks)
-        self._drawn_marks = {}
-        self.update()
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place_overlays()
 
+    def _place_overlays(self):
+        try:
+            self.underground_bar.place(self.width(), self.height())
+            if self.btn_underground_ctx.isVisible():
+                self.btn_underground_ctx.adjustSize()
+                x = max(8, (self.width() - self.btn_underground_ctx.width()) // 2)
+                self.btn_underground_ctx.move(x, 14)
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------- underground
+    def _ud(self):
+        return self.underground_data
+
+    def _populate_underground_groups(self):
+        ud = self._ud()
+        bar = getattr(self, "underground_bar", None)
+        if bar is None:
+            return
+        if ud is not None and getattr(ud, "groups", None):
+            entries = [(g.id, g.title) for g in ud.groups]
+            entries.sort(key=lambda pair: (pair[1].lower(), pair[0]))
+            bar.set_groups(entries)
+            bar.set_available(True)
+            bar.btn_toggle.setToolTip(
+                "Подземные карты: показать/скрыть слои подземелий и выбрать этаж"
+            )
+        else:
+            bar.set_groups([])
+            bar.set_available(False)
+            bar.btn_toggle.setToolTip(
+                "Подземные карты недоступны: нет data/underground.json "
+                "(запустите setup_data.py)"
+            )
+
+    def _nearest_group_to_view(self) -> Optional[int]:
+        ud = self._ud()
+        if ud is None or not getattr(ud, "groups", None):
+            return None
+        cx, cy = self.center.x(), self.center.y()
+        best_gid = None
+        best_d = None
+        for g in ud.groups:
+            if not g.floors:
+                continue
+            min_lx = min(f.lx for f in g.floors)
+            max_rx = max(f.rx for f in g.floors)
+            min_ly = min(f.ly for f in g.floors)
+            max_ry = max(f.ry for f in g.floors)
+            hx = (min_lx + max_rx) * 0.5
+            hy = (min_ly + max_ry) * 0.5
+            mx, my = self.mapdata.hoyolab_to_map(hx, hy)
+            inside = min_lx <= self.mapdata.map_to_hoyolab(cx, cy)[0] <= max_rx and \
+                min_ly <= self.mapdata.map_to_hoyolab(cx, cy)[1] <= max_ry
+            d = 0.0 if inside else (mx - cx) ** 2 + (my - cy) ** 2
+            if best_d is None or d < best_d:
+                best_d = d
+                best_gid = g.id
+        return best_gid
+
+    def _bar_sync(self):
+        ud = self._ud()
+        bar = getattr(self, "underground_bar", None)
+        if bar is None:
+            return
+        if ud is None or not getattr(ud, "groups", None):
+            bar.set_enabled_state(False)
+            return
+        g = ud.group(self.active_group_id) if self.active_group_id is not None else None
+        floors = []
+        if g is not None:
+            for idx, f in enumerate(g.floors):
+                short = f.short or f"{idx + 1}"
+                floors.append((f.id, short, f.name or f"Этаж {idx + 1}"))
+        bar.set_multi_level(bool(self.multi_level_mode))
+        bar.set_enabled_state(bool(self.underground_enabled))
+        bar.set_group(g.id if g is not None else None, floors,
+                      self.active_floor_id if self.underground_enabled else None)
+
+    def _focus_floor(self, floor):
+        """Показать выбранный подземный этаж целиком (bbox overlay в центре)."""
+        if floor is None:
+            return
+        md = self.mapdata
+        try:
+            ox0, oy0 = md.hoyolab_to_map(float(floor.lx), float(floor.ly))
+            ox1, oy1 = md.hoyolab_to_map(float(floor.rx), float(floor.ry))
+        except Exception:
+            return
+        x0, x1 = sorted((float(ox0), float(ox1)))
+        y0, y1 = sorted((float(oy0), float(oy1)))
+        cx, cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+        bw, bh = max(1.0, x1 - x0), max(1.0, y1 - y0)
+        fit = min(self._w / bw, self._h / bh) * 0.86
+        self.center_on(cx, cy, float(np.clip(fit, MIN_SCALE, MAX_SCALE)))
+
+    def set_underground_group(self, group_id: int, floor_id: Optional[int] = None) -> bool:
+        ud = self._ud()
+        g = ud.group(group_id) if ud is not None else None
+        if g is None or not g.floors:
+            return False
+        floor = None
+        if floor_id is not None:
+            floor = ud.floor_in_group(g.id, int(floor_id))
+        if floor is None:
+            floor = g.default_floor()
+        new_fid = int(floor.id) if floor is not None else None
+        changed = (not self.underground_enabled
+                   or self.active_group_id != int(g.id)
+                   or self.active_floor_id != new_fid)
+        if not self.underground_enabled:
+            # запомним наземный вид, чтобы вернуться к нему при выключении слоя
+            self._surface_view = (float(self.center.x()), float(self.center.y()),
+                                  float(self.scale))
+        self.active_group_id = int(g.id)
+        self.active_floor_id = new_fid
+        self.underground_enabled = True
+        self.canvas_clear_context()
+        if changed:
+            self._focus_floor(floor)
+        self._bar_sync()
+        self.update()
+        self.win.on_underground_changed(self.underground_enabled, floor)
+        return True
+
+    def set_underground_enabled(self, enabled: bool) -> bool:
+        ud = self._ud()
+        if enabled:
+            if ud is None or not getattr(ud, "groups", None):
+                self.underground_bar.set_enabled_state(False)
+                return False
+            if self.multi_level_mode and not self.underground_enabled:
+                # Многоуровневый режим: открываем панель и остаёмся на обзоре —
+                # подземные цели видны на наземной карте, этаж выбирается в панели.
+                self.underground_enabled = True
+                self._bar_sync()
+                self.update()
+                self.win.on_underground_changed(True, None)
+                return True
+            if self.active_group_id is not None and ud.group(self.active_group_id) is not None:
+                return self.set_underground_group(self.active_group_id, self.active_floor_id)
+            if self._context_group_id is not None and ud.group(self._context_group_id) is not None:
+                return self.set_underground_group(self._context_group_id)
+            gid = self._nearest_group_to_view()
+            if gid is None:
+                return False
+            return self.set_underground_group(gid)
+        was = self.underground_enabled
+        self.underground_enabled = False
+        self.active_floor_id = None
+        if self.multi_level_mode:
+            self.multi_level_mode = False
+            self.underground_bar.set_multi_level(False)
+            self._store_setting("multi_level", False)
+        if was and self._surface_view is not None:
+            cx, cy, sc = self._surface_view
+            self.center_on(cx, cy, sc)
+        self._bar_sync()
+        self.update()
+        if was:
+            self.win.on_underground_changed(False, None)
+        return True
+
+    def set_multi_level(self, enabled: bool, persist: bool = True) -> bool:
+        """Переключатель режима карты: обычная / многоуровневая.
+
+        В обычном режиме подземные слои скрыты и открываются только при выборе
+        входа или подземной метки. В многоуровневом режиме слой доступен для
+        свободного выбора локаций/этажей, а подземные цели видны на обзоре.
+        """
+        enabled = bool(enabled)
+        if self.multi_level_mode == enabled:
+            self.underground_bar.set_multi_level(enabled)
+            if enabled and not self.underground_enabled:
+                return self.set_underground_enabled(True)
+            if not enabled and self.underground_enabled:
+                return self.set_underground_enabled(False)
+            return True
+        self.multi_level_mode = enabled
+        self.underground_bar.set_multi_level(enabled)
+        if persist:
+            self._store_setting("multi_level", enabled)
+        if enabled:
+            ok = self.set_underground_enabled(True)
+            if not ok:
+                self.multi_level_mode = False
+                self.underground_bar.set_multi_level(False)
+                if persist:
+                    self._store_setting("multi_level", False)
+                return False
+            return True
+        if self.underground_enabled:
+            return self.set_underground_enabled(False)
+        self._bar_sync()
+        self.update()
+        return True
+
+    def set_active_floor(self, floor_id: int) -> bool:
+        ud = self._ud()
+        g = ud.group(self.active_group_id) if ud is not None else None
+        if g is None:
+            return False
+        floor = ud.floor_in_group(g.id, int(floor_id))
+        if floor is None:
+            return False
+        changed = (not self.underground_enabled) or self.active_floor_id != int(floor.id)
+        if not self.underground_enabled:
+            self._surface_view = (float(self.center.x()), float(self.center.y()),
+                                  float(self.scale))
+        self.active_floor_id = int(floor.id)
+        self.underground_enabled = True
+        if changed:
+            self._focus_floor(floor)
+        self._bar_sync()
+        self.update()
+        self.win.on_underground_changed(True, floor)
+        return True
+
+    def _on_underground_toggle(self, checked: bool):
+        if checked:
+            if not self.multi_level_mode:
+                ok = self.set_multi_level(True)
+            else:
+                ok = self.set_underground_enabled(True)
+            if not ok:
+                self.underground_bar.set_enabled_state(False)
+        else:
+            if self.multi_level_mode:
+                self.set_multi_level(False)
+            else:
+                self.set_underground_enabled(False)
+
+    def _on_bar_multi_toggled(self, checked: bool):
+        self.set_multi_level(bool(checked))
+
+    def _on_bar_surface_clicked(self):
+        if self.multi_level_mode:
+            self.set_multi_level(False)
+        else:
+            self.set_underground_enabled(False)
+
+    def _on_bar_group_selected(self, group_id: int):
+        self.set_underground_group(int(group_id))
+
+    def _on_bar_floor_selected(self, floor_id: int):
+        self.set_active_floor(int(floor_id))
+
+    def open_underground_for_point(self, point_idx: Optional[int]) -> bool:
+        """Если точка лежит на подземном этаже — открыть её этаж."""
+        if point_idx is None:
+            return False
+        ud = self._ud()
+        pd = self.app.points_db
+        if ud is None or not hasattr(pd, "is_underground") or not pd.is_underground(point_idx):
+            return False
+        try:
+            fid = int(pd.floor_id[int(point_idx)])
+        except (IndexError, TypeError, ValueError):
+            return False
+        floor = ud.floor(fid)
+        if floor is None:
+            return False
+        return self.set_underground_group(floor.group_id, floor.id)
+
+    def set_context_point(self, point_idx: Optional[int], auto_open: bool = True):
+        """Обработать выбор точки: вход/подземная метка открывает свою подземную карту.
+
+        Как на официальной карте: выбор входа (ТП/пещеры) или метки на подземном
+        этаже автоматически показывает соответствующую подземную локацию/этаж.
+        При ``auto_open=False`` только запоминает контекст и показывает кнопку.
+        """
+        self.selected_point_idx = point_idx
+        self._context_group_id = None
+        ud = self._ud()
+        pd = self.app.points_db
+        if ud is None or point_idx is None or not hasattr(pd, "groups_for_index"):
+            self.btn_underground_ctx.hide()
+            return
+        if hasattr(pd, "is_underground") and pd.is_underground(int(point_idx)):
+            self.btn_underground_ctx.hide()
+            if auto_open:
+                self.open_underground_for_point(int(point_idx))
+            return
+        groups = pd.groups_for_index(int(point_idx))
+        if not groups:
+            self.btn_underground_ctx.hide()
+            return
+        gid = int(groups[0])
+        g = ud.group(gid)
+        if g is None or not g.floors:
+            self.btn_underground_ctx.hide()
+            return
+        if auto_open:
+            # Официальное поведение: выбор входа сразу открывает подземную карту.
+            self.btn_underground_ctx.hide()
+            self.set_underground_group(gid)
+            return
+        self._context_group_id = gid
+        title = g.title
+        if len(title) > 34:
+            title = title[:33] + "…"
+        suffix = f" ({len(g.floors)} эт.)" if len(g.floors) > 1 else ""
+        self.btn_underground_ctx.setText(f"Подземная карта: {title}{suffix}")
+        self.btn_underground_ctx.setVisible(self.mode == "normal")
+        self.btn_underground_ctx.adjustSize()
+        self._place_overlays()
+
+    def open_underground_for_context(self):
+        if self._context_group_id is not None:
+            self.set_underground_group(self._context_group_id)
+            self.canvas_clear_context()
+
+    def canvas_clear_context(self):
+        self._context_group_id = None
+        self.btn_underground_ctx.hide()
+
+    def _active_floor(self):
+        if not self.underground_enabled or self.active_floor_id is None:
+            return None
+        ud = self._ud()
+        if ud is None:
+            return None
+        floor = ud.floor(self.active_floor_id)
+        if floor is None:
+            return None
+        if self.active_group_id is not None and floor.group_id != self.active_group_id:
+            return None
+        return floor
+
+    def _point_level_badge(self, point_idx: int, active_floor):
+        """Есть ли у точки несколько уровней и совпадает ли она с активным.
+
+        Возвращает (показывать_значок_слоёв, тот_же_уровень). Значок синий,
+        когда точка находится на текущем уровне (как в игре), и тёмный — когда
+        уровень другой (например, поверхностный вход при открытом подземном
+        этаже или подземная метка на другом этаже).
+        """
+        pd = self.app.points_db
+        ud = self._ud()
+        if ud is None:
+            return False, False
+        try:
+            i = int(point_idx)
+        except (TypeError, ValueError):
+            return False, False
+        is_ug = bool(pd.is_underground(i)) if hasattr(pd, "is_underground") else False
+        groups = pd.groups_for_index(i) if hasattr(pd, "groups_for_index") else []
+        if not is_ug and not groups:
+            return False, False
+        if is_ug:
+            try:
+                p_floor = int(pd.floor_id[i])
+            except Exception:
+                p_floor = 0
+            if active_floor is not None:
+                same = (p_floor == int(active_floor.id))
+            else:
+                same = False
+            return True, same
+        # Поверхностный вход/ТП, связанный с подземной локацией.
+        same = active_floor is None
+        return True, same
+
+    def background_floors(self, floor) -> List:
+        """Этажи-соседи, рисуемые затемнённым фоном под активным уровнем.
+
+        Как в игре: активный уровень (например B1) показывается полностью, а
+        следующий за ним (B2) — затемнённым фоном. Для последнего этажа фоном
+        берём предыдущий, чтобы стопка уровней всегда читалась.
+        """
+        if floor is None:
+            return []
+        ud = self._ud()
+        if ud is None:
+            return []
+        g = ud.group(getattr(floor, "group_id", None))
+        if g is None or len(g.floors) < 2:
+            return []
+        ids = [int(f.id) for f in g.floors]
+        try:
+            idx = ids.index(int(floor.id))
+        except ValueError:
+            return []
+        if idx + 1 < len(g.floors):
+            return [g.floors[idx + 1]]
+        if idx - 1 >= 0:
+            return [g.floors[idx - 1]]
+        return []
+
+    def _overlay_pixmap(self, floor) -> Optional[QPixmap]:
+        if floor is None:
+            return None
+        fid = int(floor.id)
+        cached = self._overlay_cache.get(fid)
+        if cached is None:
+            path = getattr(floor, "image_path", "")
+            cached = QPixmap(path) if path else QPixmap()
+            self._overlay_cache[fid] = cached
+        else:
+            self._overlay_cache.move_to_end(fid)
+        # Крупные PNG-подложки не копим бесконечно: держим последние показанные.
+        while len(self._overlay_cache) > self.MAX_OVERLAY_CACHE:
+            self._overlay_cache.popitem(last=False)
+        return cached if not cached.isNull() else None
+
+    # --------------------------------------------------------------- data
     def set_mode(self, mode: str):
         self.mode = mode
         if mode == "normal":
             self.setCursor(Qt.CursorShape.OpenHandCursor)
+            if self._context_group_id is not None:
+                self.btn_underground_ctx.show()
+                self._place_overlays()
         else:
             self.setCursor(Qt.CursorShape.CrossCursor)
+            self.btn_underground_ctx.hide()
         self.win.on_mode_changed(mode)
         self.update()
 
     def visible_point_layers(self):
         """Индексы точек для отрисовки: (выбранные цели, базовые значки).
 
-        Базовые точки (ТП, статуи, подземелья) рисуются всегда, но без подписей и
-        только для категорий, которые сейчас НЕ выбраны как отслеживаемые. Если
-        категория выбрана, её точки приходят из filtered_idx и рисуются как обычные
-        цели — с названиями на крупном масштабе и с попаданием в HUD/радар.
+        На наземной карте подземные точки скрыты (как на официальной карте);
+        исключение — многоуровневый режим, где активные подземные цели видны на
+        обзоре. На выбранном подземном этаже показываются выбранные категории
+        как цели с подписями, базовые значки (ТП/статуи/подземелья) и входы
+        этого этажа.
         """
         pd = self.app.points_db
+        active_types = getattr(self.app, "active_types", None) or ()
+        collected = getattr(self.app, "collected_ids", None) or ()
+        label_ids = getattr(pd, "label_ids", None)
+        ids = getattr(pd, "ids", None)
+
+        # --- подземный этаж ---
+        floor = self._active_floor()
+        if floor is not None and hasattr(pd, "indices_for_floor"):
+            floor_idx = np.asarray(pd.indices_for_floor(floor.id), dtype=np.int64)
+            if len(floor_idx) == 0:
+                return floor_idx, floor_idx
+            labels_arr = np.asarray(label_ids) if label_ids is not None else None
+            ids_arr = np.asarray(ids) if ids is not None else None
+            sel_arr = (np.fromiter((int(x) for x in active_types), dtype=np.int64)
+                       if active_types else np.zeros(0, dtype=np.int64))
+            col_arr = (np.fromiter((int(x) for x in collected), dtype=np.int64)
+                       if collected else np.zeros(0, dtype=np.int64))
+            selected_mask = np.zeros(len(floor_idx), dtype=bool)
+            if labels_arr is not None and len(sel_arr):
+                selected_mask = np.isin(labels_arr[floor_idx], sel_arr)
+            collected_mask = np.zeros(len(floor_idx), dtype=bool)
+            if ids_arr is not None and len(col_arr):
+                collected_mask = np.isin(ids_arr[floor_idx], col_arr)
+            active = floor_idx[selected_mask & ~collected_mask]
+
+            base_types = getattr(pd, "base_map_types", None)
+            if base_types is None:
+                base_types = base_map_type_ids(getattr(pd, "categories", None))
+            keep_base = ~selected_mask & ~collected_mask
+            if base_types and labels_arr is not None:
+                base_arr = np.fromiter((int(x) for x in base_types), dtype=np.int64)
+                keep_base &= np.isin(labels_arr[floor_idx], base_arr)
+            else:
+                keep_base[:] = False
+            base = floor_idx[keep_base]
+
+            # Входы/ТП, привязанные к этажу, тоже показываем как ориентиры.
+            index_by_id = getattr(pd, "index_by_id", None)
+            if isinstance(index_by_id, dict):
+                ent_list = []
+                for eid in getattr(floor, "entrance_ids", ()) or ():
+                    ei = index_by_id.get(int(eid))
+                    if ei is not None:
+                        ent_list.append(int(ei))
+                if ent_list:
+                    ent = np.asarray(ent_list, dtype=np.int64)
+                    if ids_arr is not None and len(col_arr):
+                        ent = ent[~np.isin(ids_arr[ent], col_arr)]
+                    base = np.unique(np.concatenate([base, ent]))
+                    if len(active) > 0:
+                        base = base[~np.isin(base, active)]
+            return active, base
+
+        # --- наземная карта ---
         active = getattr(self.app, "filtered_idx", None)
         if active is None:
             active = np.zeros(0, dtype=np.int64)
@@ -214,23 +732,91 @@ class MapCanvas(QWidget):
             else:
                 base = np.zeros(0, dtype=np.int64)
         base = np.asarray(base, dtype=np.int64)
-        if len(base) == 0:
-            return active, base
 
-        label_ids = getattr(pd, "label_ids", None)
-        active_types = getattr(self.app, "active_types", None) or ()
-        if label_ids is not None and active_types:
-            active_arr = np.fromiter((int(x) for x in active_types), dtype=np.int64)
-            base_labels = np.asarray(label_ids)[base]
-            base = base[~np.isin(base_labels, active_arr)]
+        if len(base) > 0:
+            if label_ids is not None and active_types:
+                active_arr = np.fromiter((int(x) for x in active_types), dtype=np.int64)
+                base_labels = np.asarray(label_ids)[base]
+                base = base[~np.isin(base_labels, active_arr)]
 
-        collected = getattr(self.app, "collected_ids", None) or ()
-        if len(base) > 0 and collected:
-            ids = getattr(pd, "ids", None)
-            if ids is not None:
+            if ids is not None and collected:
                 collected_arr = np.fromiter((int(x) for x in collected), dtype=np.int64)
                 base = base[~np.isin(np.asarray(ids)[base], collected_arr)]
+
+        # Скрываем подземные точки на наземной карте (HoYoLAB-стиль): в обычном
+        # режиме они не показываются даже при фильтре «Только подземные».
+        ug = getattr(pd, "underground", None)
+        if ug is not None:
+            ug_arr = np.asarray(ug, dtype=bool)
+            keep_active_ug = bool(self.multi_level_mode)
+            if len(active) > 0 and not keep_active_ug:
+                active = active[~ug_arr[active]]
+            if len(base) > 0:
+                base = base[~ug_arr[base]]
         return active, base
+
+    def hidden_point_indices(self) -> np.ndarray:
+        """Индексы собранных/скрытых точек активных (или базовых) категорий."""
+        if not self.show_hidden:
+            return np.zeros(0, dtype=np.int64)
+        pd = self.app.points_db
+        collected = getattr(self.app, "collected_ids", None) or ()
+        if not collected:
+            return np.zeros(0, dtype=np.int64)
+        index_by_id = getattr(pd, "index_by_id", None)
+        if not isinstance(index_by_id, dict):
+            return np.zeros(0, dtype=np.int64)
+        active_types = {int(x) for x in (getattr(self.app, "active_types", None) or ())}
+        base_types = getattr(pd, "base_map_types", None)
+        if base_types is None:
+            base_types = base_map_type_ids(getattr(pd, "categories", None))
+        base_types = {int(x) for x in (base_types or ())}
+        if not active_types and not base_types:
+            return np.zeros(0, dtype=np.int64)
+        labels = getattr(pd, "label_ids", None)
+        ug = getattr(pd, "underground", None)
+        floor = self._active_floor()
+        out = []
+        for pid in collected:
+            try:
+                idx = index_by_id.get(int(pid))
+            except (TypeError, ValueError):
+                idx = None
+            if idx is None:
+                continue
+            lab = int(labels[idx]) if labels is not None else -1
+            if lab not in active_types and lab not in base_types:
+                continue
+            if floor is not None:
+                try:
+                    fid = int(pd.floor_id[idx])
+                except Exception:
+                    continue
+                if fid != int(floor.id):
+                    continue
+            elif ug is not None and bool(ug[idx]) and not self.multi_level_mode:
+                continue
+            out.append(int(idx))
+        if not out:
+            return np.zeros(0, dtype=np.int64)
+        return np.asarray(sorted(set(out)), dtype=np.int64)
+
+    def _icon_for_label(self, label_id: int) -> Optional[QPixmap]:
+        """QPixmap иконки категории (кэшируется); None -> рисуем фигуру."""
+        key = int(label_id)
+        if key in self._icon_cache:
+            return self._icon_cache[key]
+        pd = self.app.points_db
+        path = None
+        label_icons = getattr(pd, "label_icons", None)
+        if isinstance(label_icons, dict):
+            path = label_icons.get(key)
+        pm = QPixmap(path) if path else QPixmap()
+        if pm.isNull():
+            self._icon_cache[key] = None
+            return None
+        self._icon_cache[key] = pm
+        return pm
 
     # --------------------------------------------------------------- paint
     def paintEvent(self, event):
@@ -251,15 +837,82 @@ class MapCanvas(QWidget):
             p.drawPixmap(QRectF(tl, br), self.pixmap, QRectF(mx0, my0, mx1 - mx0, my1 - my0))
         p.setClipRect(QRectF(0, 0, w, h))
 
+        # 1b. подложка подземного этажа: сначала затемнённый следующий уровень
+        # (как фон-стопка в игре), затем активный уровень полностью.
+        floor = self._active_floor()
+        if floor is not None:
+            p.fillRect(self.rect(), QColor(6, 10, 16, 145))
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            for bg_floor in self.background_floors(floor):
+                pm_bg = self._overlay_pixmap(bg_floor)
+                if pm_bg is None:
+                    continue
+                bx0, by0 = md.hoyolab_to_map(float(bg_floor.lx), float(bg_floor.ly))
+                bx1, by1 = md.hoyolab_to_map(float(bg_floor.rx), float(bg_floor.ry))
+                btl = self.map_to_screen(bx0, by0)
+                bbr = self.map_to_screen(bx1, by1)
+                p.save()
+                p.setOpacity(0.32)
+                p.drawPixmap(QRectF(btl, bbr), pm_bg, QRectF(pm_bg.rect()))
+                p.restore()
+            pm = self._overlay_pixmap(floor)
+            if pm is not None:
+                ox0, oy0 = md.hoyolab_to_map(float(floor.lx), float(floor.ly))
+                ox1, oy1 = md.hoyolab_to_map(float(floor.rx), float(floor.ry))
+                stl = self.map_to_screen(ox0, oy0)
+                sbr = self.map_to_screen(ox1, oy1)
+                p.save()
+                p.setOpacity(1.0)
+                p.drawPixmap(QRectF(stl, sbr), pm, QRectF(pm.rect()))
+                p.restore()
+
         # 2. точки HoYoLAB: базовые значки ТП/статуй/подземелий (без подписей)
         #    и выбранные в фильтре цели (с подписями на крупном масштабе)
         pd = self.app.points_db
         if self.show_hoyolab:
             active_idx, base_idx = self.visible_point_layers()
+            hidden_idx = self.hidden_point_indices() if self.show_hidden else None
             colors = self.app.group_colors
             shapes_arr = getattr(pd, "shape_index", None)
+            labels_arr = getattr(pd, "label_ids", None)
+            badge_cache = {}
 
-            def _draw_layer(layer_idx, *, labeled: bool, max_drawn: int):
+            def _level_badge(point_idx: int):
+                if point_idx in badge_cache:
+                    return badge_cache[point_idx]
+                res = self._point_level_badge(point_idx, floor)
+                badge_cache[point_idx] = res
+                return res
+
+            def _draw_level_badge(sx: float, sy: float, size: float, same_level: bool):
+                if same_level:
+                    fill = QColor("#1f8fff")
+                    edge = QColor(215, 240, 255, 235)
+                    ink = QColor(255, 255, 255, 245)
+                else:
+                    fill = QColor(18, 24, 34, 235)
+                    edge = QColor(165, 182, 204, 220)
+                    ink = QColor(225, 235, 248, 230)
+                r = max(5.0, size * 0.27)
+                cx = sx + size * 0.32
+                cy = sy + size * 0.32
+                p.save()
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                p.setBrush(fill)
+                p.setPen(QPen(edge, 1.1))
+                p.drawEllipse(QPointF(cx, cy), r, r)
+                p.setPen(QPen(ink, 1.15))
+                d = r * 0.52
+                p.drawLine(QPointF(cx - d, cy + 0.15 * r), QPointF(cx, cy - d * 0.95))
+                p.drawLine(QPointF(cx, cy - d * 0.95), QPointF(cx + d, cy + 0.15 * r))
+                p.drawLine(QPointF(cx - d * 0.78, cy + 0.52 * r),
+                           QPointF(cx, cy + 1.10 * r))
+                p.drawLine(QPointF(cx, cy + 1.10 * r),
+                           QPointF(cx + d * 0.78, cy + 0.52 * r))
+                p.restore()
+
+            def _draw_layer(layer_idx, *, labeled: bool, max_drawn: int,
+                            hidden: bool = False):
                 if layer_idx is None or len(layer_idx) == 0:
                     return
                 px = np.asarray(pd.px[layer_idx], dtype=np.float64)
@@ -276,16 +929,54 @@ class MapCanvas(QWidget):
                 for j in range(len(sel)):
                     i = int(layer_idx[sel[j]])
                     gi = int(pd.group_index[i])
-                    sh = int(shapes_arr[i]) if shapes_arr is not None else 0
-                    draw_marker(p, sh, float(sx[j]), float(sy[j]), radius,
-                                QColor(*colors[gi % len(colors)]),
-                                outline=QColor(8, 12, 18, 210), outline_width=1.2)
+                    rgb = colors[gi % len(colors)]
+                    icon_pm = None
+                    if labels_arr is not None:
+                        icon_pm = self._icon_for_label(int(labels_arr[i]))
+                    if hidden:
+                        if icon_pm is not None:
+                            size = 20.0 if len(sel) < 260 else 15.0
+                            p.save()
+                            p.setOpacity(0.34)
+                            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                            p.drawPixmap(
+                                QRectF(float(sx[j]) - size / 2.0,
+                                       float(sy[j]) - size / 2.0, size, size),
+                                icon_pm, QRectF(icon_pm.rect()),
+                            )
+                            p.restore()
+                        else:
+                            rgba = QColor(*rgb)
+                            rgba.setAlpha(80)
+                            draw_marker(p, int(shapes_arr[i]) if shapes_arr is not None else 0,
+                                        float(sx[j]), float(sy[j]), radius, rgba,
+                                        outline=QColor(8, 12, 18, 90), outline_width=1.0)
+                        continue
+                    if icon_pm is not None:
+                        size = 20.0 if len(sel) < 260 else 15.0
+                        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                        p.drawPixmap(
+                            QRectF(float(sx[j]) - size / 2.0,
+                                   float(sy[j]) - size / 2.0, size, size),
+                            icon_pm, QRectF(icon_pm.rect()),
+                        )
+                    else:
+                        size = 14.0 if len(sel) < 260 else 11.0
+                        sh = int(shapes_arr[i]) if shapes_arr is not None else 0
+                        draw_marker(p, sh, float(sx[j]), float(sy[j]), radius,
+                                    QColor(*rgb),
+                                    outline=QColor(8, 12, 18, 210), outline_width=1.2)
+                    has_levels, same_level = _level_badge(i)
+                    if has_levels:
+                        _draw_level_badge(float(sx[j]), float(sy[j]), max(14.0, size),
+                                          same_level)
                 if labeled and self.scale > 0.42 and len(sel) <= 90:
                     f = p.font()
                     f.setPointSizeF(8.0)
                     p.setFont(f)
                     for j in range(len(sel)):
-                        name = pd.names[int(layer_idx[sel[j]])]
+                        i = int(layer_idx[sel[j]])
+                        name = pd.names[i]
                         if len(name) > 26:
                             name = name[:25] + "…"
                         tx, ty = float(sx[j]) + 6.0, float(sy[j]) - 4.0
@@ -294,7 +985,10 @@ class MapCanvas(QWidget):
                         p.setPen(QColor(236, 242, 248, 235))
                         p.drawText(QPointF(tx, ty), name)
 
-            # сначала фоновые базовые значки, поверх — выбранные цели
+            # сначала полупрозрачные собранные метки, затем базовые значки и цели
+            if hidden_idx is not None:
+                _draw_layer(hidden_idx, labeled=False,
+                            max_drawn=self.MAX_POINTS_DRAWN * 2, hidden=True)
             _draw_layer(base_idx, labeled=False, max_drawn=self.MAX_BASE_POINTS_DRAWN)
             _draw_layer(active_idx, labeled=True, max_drawn=self.MAX_POINTS_DRAWN)
 
@@ -307,47 +1001,7 @@ class MapCanvas(QWidget):
             p.setPen(QPen(QColor(77, 184, 255, 230), 1.6))
             p.drawEllipse(hp, 15.0, 15.0)
 
-        # 4. пользовательские метки
-        self._drawn_marks = {}
-        f = p.font()
-        for m in self.marks:
-            if m.layer in self.hidden_layers:
-                continue
-            if self._drag_mark_id == m.id and self._drag_pos is not None:
-                x, y = self._drag_pos
-            else:
-                x, y = m.x, m.y
-            sp = self.map_to_screen(x, y)
-            self._drawn_marks[m.id] = sp
-            selected = (m.id == self.selected_mark_id)
-            col = QColor(m.color)
-            if not col.isValid():
-                col = QColor(MARK_COLOR_DEFAULT)
-            if selected:
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.setPen(QPen(QColor(255, 255, 255, 150), 1.4))
-                p.drawEllipse(sp, 13.0, 13.0)
-            p.setPen(QPen(QColor(255, 255, 255, 235), 2.0 if selected else 1.4))
-            p.setBrush(col)
-            r = 8.0 if selected else 7.0
-            p.drawEllipse(sp, r, r)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(255, 255, 255, 240))
-            p.drawEllipse(sp, 2.2, 2.2)
-            if self.scale > 0.22 or selected:
-                f.setPointSizeF(8.6)
-                f.setBold(selected)
-                p.setFont(f)
-                text = m.title if len(m.title) <= 30 else m.title[:29] + "…"
-                tx, ty = sp.x() + 11.0, sp.y() + 4.0
-                p.setPen(QColor(0, 0, 0, 215))
-                p.drawText(QPointF(tx + 1, ty + 1), text)
-                p.setPen(QColor("#ffffff"))
-                p.drawText(QPointF(tx, ty), text)
-        f.setBold(False)
-        p.setFont(f)
-
-        # 5. игрок
+        # 4. игрок
         snap = self.app.service.get_snapshot()
         if snap.has_position and snap.status not in ("no_position", "no_window"):
             sp = self.map_to_screen(snap.map_x, snap.map_y)
@@ -359,6 +1013,7 @@ class MapCanvas(QWidget):
             p.setPen(QPen(QColor(255, 255, 255, 235), 2.0))
             p.setBrush(QColor("#2f9bff") if not stale else QColor("#8794a6"))
             p.drawEllipse(sp, 6.5, 6.5)
+            f = p.font()
             f.setPointSizeF(8.6)
             f.setBold(True)
             p.setFont(f)
@@ -370,11 +1025,26 @@ class MapCanvas(QWidget):
             f.setBold(False)
             p.setFont(f)
 
-        # 6. подсказка режима
+        # 4b. бейдж активного подземного этажа
+        if floor is not None:
+            text = f"Подземная карта: {floor.name}"
+            if len(text) > 54:
+                text = text[:53] + "…"
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(text)
+            br = QRectF(14.0, 14.0, tw + 26.0, 28.0)
+            path = QPainterPath()
+            path.addRoundedRect(br, 8.0, 8.0)
+            p.fillPath(path, QColor(10, 15, 22, 228))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(124, 196, 255, 150), 1.2))
+            p.drawPath(path)
+            p.setPen(QColor("#dff1ff"))
+            p.drawText(br, Qt.AlignmentFlag.AlignCenter, text)
+
+        # 5. подсказка режима
         banner = None
-        if self.mode == "add":
-            banner = "Кликните по карте, чтобы поставить метку  ·  Esc — отмена"
-        elif self.mode == "pick":
+        if self.mode == "pick":
             banner = "Кликните по карте в месте, где сейчас игрок  ·  Esc — отмена"
         if banner:
             fm = p.fontMetrics()
@@ -383,35 +1053,22 @@ class MapCanvas(QWidget):
             path = QPainterPath()
             path.addRoundedRect(br, 8.0, 8.0)
             p.fillPath(path, QColor(10, 15, 22, 228))
+            p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(77, 184, 255, 140), 1.2))
             p.drawPath(path)
             p.setPen(QColor("#e6edf3"))
             p.drawText(br, Qt.AlignmentFlag.AlignCenter, banner)
 
     # --------------------------------------------------------------- hit-test
-    def mark_at(self, pos: QPointF) -> Optional[Mark]:
-        best = None
-        best_d = 12.0
-        for m in self.marks:
-            if m.layer in self.hidden_layers:
-                continue
-            sp = self._drawn_marks.get(m.id)
-            if sp is None:
-                if self._drag_mark_id == m.id and self._drag_pos is not None:
-                    sp = self.map_to_screen(*self._drag_pos)
-                else:
-                    sp = self.map_to_screen(m.x, m.y)
-            d = math.hypot(sp.x() - pos.x(), sp.y() - pos.y())
-            if d <= best_d:
-                best_d = d
-                best = m
-        return best
-
     def hoyo_at(self, pos: QPointF) -> Optional[int]:
         if not self.show_hoyolab:
             return None
         active_idx, base_idx = self.visible_point_layers()
         parts = [x for x in (active_idx, base_idx) if x is not None and len(x) > 0]
+        if self.show_hidden:
+            hid = self.hidden_point_indices()
+            if hid is not None and len(hid) > 0:
+                parts.append(hid)
         if not parts:
             return None
         idx_all = np.concatenate(parts)
@@ -446,24 +1103,18 @@ class MapCanvas(QWidget):
                     self.set_mode("normal")
                     self.app.set_player_position_from_map(mx, my)
                 return
-            if self.mode == "add":
-                if 0 <= mx <= self.mapdata.map_w and 0 <= my <= self.mapdata.map_h:
-                    self.set_mode("normal")
-                    self.app.add_mark_at(mx, my)
-                return
-            mark = self.mark_at(pos)
-            if mark is not None:
-                self.selected_mark_id = mark.id
-                self._drag_mark_id = mark.id
-                self._drag_pos = (mark.x, mark.y)
-                self._drag_moved = False
-                self.win.on_mark_selected(mark.id)
-                self.update()
-                return
             point_idx = self.hoyo_at(pos)
             if point_idx is not None:
                 pd = self.app.points_db
+                # Полупрозрачная собранная метка: клик возвращает её на карту.
+                if self.show_hidden and self._is_collected(point_idx):
+                    restore = getattr(self.app, "restore_collected", None)
+                    if callable(restore):
+                        restore(int(pd.ids[point_idx]))
+                        self.update()
+                        return
                 self.highlight_point = (float(pd.px[point_idx]), float(pd.py[point_idx]))
+                self.set_context_point(point_idx)
                 self.win.on_point_picked(point_idx)
                 self.update()
                 return
@@ -477,98 +1128,77 @@ class MapCanvas(QWidget):
     def mouseMoveEvent(self, event):
         pos = event.position()
         mx, my = self.screen_to_map(pos)
-        if self._drag_mark_id is not None and (event.buttons() & Qt.MouseButton.LeftButton):
-            self._drag_pos = (float(mx), float(my))
-            self._drag_moved = True
-            self.update()
-        elif self._panning and self._pan_last is not None:
+        if self._panning and self._pan_last is not None:
             delta = pos - self._pan_last
             self._pan_last = pos
             self.center = QPointF(self.center.x() - delta.x() / self.scale,
                                   self.center.y() - delta.y() / self.scale)
             self._clamp_center()
             self.update()
-        self.win.on_canvas_hover(mx, my, self.hoyo_at(pos), self.mark_at(pos))
+        self.win.on_canvas_hover(mx, my, self.hoyo_at(pos))
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            if self._drag_mark_id is not None:
-                mark_id = self._drag_mark_id
-                new_pos = self._drag_pos
-                moved = self._drag_moved
-                self._drag_mark_id = None
-                self._drag_pos = None
-                self._drag_moved = False
-                if moved and new_pos is not None:
-                    mx = float(np.clip(new_pos[0], 0.0, float(self.mapdata.map_w - 1)))
-                    my = float(np.clip(new_pos[1], 0.0, float(self.mapdata.map_h - 1)))
-                    self.app.move_mark(mark_id, mx, my)
-                else:
-                    self.update()
             if self._panning:
                 self._panning = False
                 self._pan_last = None
-                self.setCursor(Qt.CursorShape.OpenHandCursor if self.mode == "normal" else Qt.CursorShape.CrossCursor)
+                self.setCursor(Qt.CursorShape.OpenHandCursor if self.mode == "normal"
+                               else Qt.CursorShape.CrossCursor)
         super().mouseReleaseEvent(event)
 
-    def mouseDoubleClickEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            mark = self.mark_at(event.position())
-            if mark is not None:
-                self.app.edit_mark(mark.id)
-                return
-        super().mouseDoubleClickEvent(event)
+    def _is_collected(self, point_idx: int) -> bool:
+        pd = self.app.points_db
+        collected = getattr(self.app, "collected_ids", None) or ()
+        try:
+            return int(pd.ids[int(point_idx)]) in {int(x) for x in collected}
+        except (IndexError, TypeError, ValueError):
+            return False
 
     def contextMenuEvent(self, event):
         pos = QPointF(event.pos())
         mx, my = self.screen_to_map(pos)
         inside = 0 <= mx <= self.mapdata.map_w and 0 <= my <= self.mapdata.map_h
-        mark = self.mark_at(pos)
         menu = QMenu(self)
-        if mark is not None:
-            act_edit = menu.addAction("Редактировать метку")
-            act_delete = menu.addAction("Удалить метку")
-            menu.addSeparator()
-        else:
-            act_edit = act_delete = None
-        act_add = menu.addAction("Добавить метку здесь")
         act_pick = menu.addAction("Указать здесь позицию игрока")
         act_copy = menu.addAction("Скопировать координаты")
-        for act in (act_add, act_pick, act_copy):
+        for act in (act_pick, act_copy):
             act.setEnabled(inside)
+        act_restore = None
+        if self.show_hoyolab:
+            point_idx = self.hoyo_at(pos)
+            if point_idx is not None and self._is_collected(point_idx):
+                pd = self.app.points_db
+                act_restore = menu.addAction(
+                    f"Вернуть метку «{pd.names[point_idx]}» (снять сбор)"
+                )
         chosen = menu.exec(event.globalPos())
         if chosen is None:
             return
-        if chosen is act_edit and mark is not None:
-            self.app.edit_mark(mark.id)
-        elif chosen is act_delete and mark is not None:
-            self.app.delete_mark(mark.id)
-        elif chosen is act_add and inside:
-            self.app.add_mark_at(mx, my)
-        elif chosen is act_pick and inside:
+        if chosen is act_pick and inside:
             self.app.set_player_position_from_map(mx, my)
         elif chosen is act_copy and inside:
-            from PyQt6.QtWidgets import QApplication
             QApplication.clipboard().setText(f"{mx:.1f}, {my:.1f}")
+        elif act_restore is not None and chosen is act_restore:
+            restore = getattr(self.app, "restore_collected", None)
+            if callable(restore) and point_idx is not None:
+                restore(int(self.app.points_db.ids[point_idx]))
+                self.update()
 
     def keyPressEvent(self, event: QKeyEvent):
         if event.key() == Qt.Key.Key_Escape:
             if self.mode != "normal":
                 self.set_mode("normal")
                 return
-        if event.key() == Qt.Key.Key_Delete and self.selected_mark_id is not None:
-            self.app.delete_mark(self.selected_mark_id)
-            return
         super().keyPressEvent(event)
 
 
 class MapWindow(QWidget):
-    """Окно интерактивной карты: поиск, слои, пользовательские метки."""
+    """Окно интерактивной карты: поиск, точки и подземные карты HoYoLAB."""
 
     def __init__(self, controller):
         super().__init__()
         self.app = controller
-        self.setWindowTitle("Genshin Smart Overlay — карта и метки")
+        self.setWindowTitle("Genshin Smart Overlay — карта и точки HoYoLAB")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
         self.resize(1320, 820)
         self.setMinimumSize(980, 640)
@@ -590,7 +1220,7 @@ class MapWindow(QWidget):
         sl.setContentsMargins(0, 0, 0, 0)
         sl.setSpacing(8)
 
-        title = QLabel("Карта и метки")
+        title = QLabel("Карта и точки HoYoLAB")
         title.setObjectName("title")
         sl.addWidget(title)
 
@@ -598,87 +1228,53 @@ class MapWindow(QWidget):
         self.tabs.setDocumentMode(True)
         sl.addWidget(self.tabs, 1)
 
-        # ------------------------------------------------ вкладка «Метки и поиск»
-        tab_marks = QWidget()
-        tm = QVBoxLayout(tab_marks)
-        tm.setContentsMargins(0, 6, 0, 0)
-        tm.setSpacing(8)
+        # ------------------------------------------------ вкладка «Поиск»
+        tab_search = QWidget()
+        ts = QVBoxLayout(tab_search)
+        ts.setContentsMargins(0, 6, 0, 0)
+        ts.setSpacing(8)
 
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Поиск: сундук, фея, название метки…")
+        self.search_edit.setPlaceholderText("Поиск: сундук, фея, точка телепортации…")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self.on_search_changed)
-        tm.addWidget(self.search_edit)
+        ts.addWidget(self.search_edit)
 
         self.result_count_lbl = QLabel("")
         self.result_count_lbl.setObjectName("muted")
-        tm.addWidget(self.result_count_lbl)
+        ts.addWidget(self.result_count_lbl)
 
         self.result_list = QListWidget()
-        self.result_list.setMaximumHeight(170)
+        self.result_list.setIconSize(QSize(20, 20))
         self.result_list.itemClicked.connect(self.on_result_clicked)
-        self.result_list.hide()
-        tm.addWidget(self.result_list)
+        ts.addWidget(self.result_list, 1)
 
-        tm.addWidget(self._section("МОИ МЕТКИ"))
-        self.marks_list = QListWidget()
-        self.marks_list.setMinimumHeight(100)
-        self.marks_list.itemSelectionChanged.connect(self.on_marks_selection_changed)
-        self.marks_list.itemDoubleClicked.connect(lambda _item: self.edit_selected_mark())
-        tm.addWidget(self.marks_list, 1)
+        hint = QLabel(
+            "Поиск идёт по всем точкам HoYoLAB. Подземные точки открываются "
+            "на своём этаже подземной карты; на наземной карте они скрыты."
+        )
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        ts.addWidget(hint)
 
         row1 = QHBoxLayout()
-        self.btn_add = QPushButton("Добавить метку")
-        self.btn_add.setObjectName("primary")
-        self.btn_add.clicked.connect(self.toggle_add_mode)
-        row1.addWidget(self.btn_add)
         self.btn_pick = QPushButton("Указать мою позицию")
         self.btn_pick.clicked.connect(self.toggle_pick_mode)
         row1.addWidget(self.btn_pick)
-        tm.addLayout(row1)
-
-        row2 = QHBoxLayout()
-        self.btn_edit = QPushButton("Изменить")
-        self.btn_edit.clicked.connect(self.edit_selected_mark)
-        row2.addWidget(self.btn_edit)
-        self.btn_center = QPushButton("К метке")
-        self.btn_center.clicked.connect(self.center_on_selected_mark)
-        row2.addWidget(self.btn_center)
-        self.btn_delete = QPushButton("Удалить")
-        self.btn_delete.setObjectName("danger")
-        self.btn_delete.clicked.connect(self.delete_selected_mark)
-        row2.addWidget(self.btn_delete)
-        tm.addLayout(row2)
-
-        tm.addWidget(self._section("СЛОИ МЕТОК"))
-        self.layers_list = QListWidget()
-        self.layers_list.setMaximumHeight(84)
-        self.layers_list.itemChanged.connect(self.on_layer_item_changed)
-        tm.addWidget(self.layers_list)
-
-        row3 = QHBoxLayout()
-        btn_export = QPushButton("Экспорт…")
-        btn_export.clicked.connect(self.export_marks)
-        row3.addWidget(btn_export)
-        btn_import = QPushButton("Импорт…")
-        btn_import.clicked.connect(self.import_marks)
-        row3.addWidget(btn_import)
         btn_fit = QPushButton("Вся карта")
         btn_fit.clicked.connect(self.canvas.fit_all)
-        row3.addWidget(btn_fit)
-        tm.addLayout(row3)
+        row1.addWidget(btn_fit)
+        ts.addLayout(row1)
 
-        row4 = QHBoxLayout()
+        row2 = QHBoxLayout()
         self.zoom_lbl = QLabel("Масштаб: 14%")
         self.zoom_lbl.setObjectName("muted")
-        row4.addWidget(self.zoom_lbl)
-        row4.addStretch(1)
+        row2.addWidget(self.zoom_lbl)
+        row2.addStretch(1)
         self.btn_undo = QPushButton("Отменить последний сбор")
         self.btn_undo.clicked.connect(self.app.undo_last_collect)
-        row4.addWidget(self.btn_undo)
-        tm.addLayout(row4)
-
-        self.tabs.addTab(tab_marks, "Метки и поиск")
+        row2.addWidget(self.btn_undo)
+        ts.addLayout(row2)
 
         # --------------------------------------------- вкладка «Точки HoYoLAB»
         tab_points = QWidget()
@@ -692,24 +1288,40 @@ class MapWindow(QWidget):
         self.chk_points.toggled.connect(self.on_toggle_points)
         tp.addWidget(self.chk_points)
 
-        hint = QLabel("Отметьте категории — их точки станут целями HUD/радара и появятся "
-                      "на карте с названиями. Точки телепортации, статуй и подземелий всегда "
-                      "показаны на карте значками без подписей; выбор сохраняется в "
-                      "data/filters.json.")
-        hint.setObjectName("muted")
-        hint.setWordWrap(True)
-        tp.addWidget(hint)
+        hint2 = QLabel("Отметьте категории — их точки станут целями HUD/радара и появятся "
+                       "на карте с названиями. Точки телепортации, статуй и подземелий всегда "
+                       "показаны на карте значками без подписей. Слой целей группирует сундуки "
+                       "и другие точки на надземные и подземные; выбор сохраняется в "
+                       "data/filters.json и data/progress.db.")
+        hint2.setObjectName("muted")
+        hint2.setWordWrap(True)
+        tp.addWidget(hint2)
 
         self.category_panel = CategoryFilterPanel(
-            self.app.points_db.categories, self.app.active_types, self
+            self.app.points_db.categories, self.app.active_types, self,
+            layer=getattr(self.app, "target_layer", "all"),
+            data_dir=getattr(self.app.points_db, "data_dir", "data"),
         )
         self.category_panel.selection_changed.connect(self.on_categories_changed)
+        self.category_panel.layer_changed.connect(self.on_layer_changed)
         tp.addWidget(self.category_panel, 1)
 
+        # Вкладка HoYoLAB-меток идёт ПЕРВОЙ, «Поиск» — второй.
         self.tabs.addTab(tab_points, "Точки HoYoLAB")
+        self.tabs.addTab(tab_search, "Поиск")
         self._update_points_tab_title()
 
-        self.info_lbl = QLabel("ЛКМ — панорама/выбор · Колесо — зум · ПКМ — меню · 2×ЛКМ — редактировать")
+        self.chk_hidden = QCheckBox("Скрытые метки")
+        self.chk_hidden.setChecked(bool(self.canvas.show_hidden))
+        self.chk_hidden.setToolTip(
+            "Показывать собранные (скрытые) метки полупрозрачными. "
+            "Клик по такой метке на карте или ПКМ → «Вернуть метку» снимает отметку сбора."
+        )
+        self.chk_hidden.toggled.connect(self.on_toggle_hidden)
+        sl.addWidget(self.chk_hidden)
+
+        self.info_lbl = QLabel("ЛКМ — панорама/выбор · Колесо — зум · ПКМ — меню · "
+                               "значок справа — подземные карты")
         self.info_lbl.setObjectName("muted")
         self.info_lbl.setWordWrap(True)
         self.info_lbl.setMinimumHeight(44)
@@ -718,10 +1330,10 @@ class MapWindow(QWidget):
 
         root.addWidget(side)
 
-        hidden = self.app.storage.get_setting("hidden_layers", [])
-        if isinstance(hidden, list):
-            self.canvas.hidden_layers = set(str(x) for x in hidden)
-        self.refresh_marks()
+        # Восстановить сохранённый режим «Многоуровневая карта» (после создания
+        # всех виджетов окна, чтобы on_underground_changed уже мог писать в info_lbl).
+        if self.canvas.multi_level_mode:
+            self.canvas.set_multi_level(True, persist=False)
 
     @staticmethod
     def _section(text: str) -> QLabel:
@@ -739,16 +1351,16 @@ class MapWindow(QWidget):
             else:
                 QWidget.show(self)
                 self.canvas.fit_all()
-        self.refresh_marks()
         self.show()
         self.raise_()
         self.activateWindow()
+        self.canvas._place_overlays()
         _force_window_foreground(self)
 
     def show_on_categories(self):
         """Открыть окно карты сразу на вкладке выбора категорий точек."""
         self.show_window()
-        self.tabs.setCurrentIndex(1)
+        self.tabs.setCurrentIndex(0)
 
     def toggle(self):
         if self.isVisible():
@@ -757,12 +1369,24 @@ class MapWindow(QWidget):
             self.show_window()
 
     def _update_points_tab_title(self):
-        self.tabs.setTabText(1, f"Точки HoYoLAB ({len(self.app.active_types)})")
+        self.tabs.setTabText(0, f"Точки HoYoLAB ({len(self.app.active_types)})")
+
+    def on_toggle_hidden(self, checked: bool):
+        self.canvas.show_hidden = bool(checked)
+        self.canvas._store_setting("show_hidden", bool(checked))
+        self.canvas.update()
 
     def on_categories_changed(self, types):
         if self._syncing_categories:
             return
         self.app.set_active_types(types)
+
+    def on_layer_changed(self, layer):
+        if self._syncing_categories:
+            return
+        fn = getattr(self.app, "set_target_layer", None)
+        if callable(fn):
+            fn(layer)
 
     def on_active_types_changed(self):
         """Вызов из контроллера после изменения active_types (в т.ч. из HUD-фильтра)."""
@@ -774,8 +1398,17 @@ class MapWindow(QWidget):
         self._update_points_tab_title()
         self.canvas.update()
 
+    def on_target_layer_changed(self):
+        """Вызов из контроллера после изменения слоя целей."""
+        self._syncing_categories = True
+        try:
+            self.category_panel.set_layer(getattr(self.app, "target_layer", "all"), emit=False)
+        finally:
+            self._syncing_categories = False
+        self.canvas.update()
+
     def hide_to_tray(self):
-        """Скрыть карту вместе с зависимым оверлеем (приложение остаётся в трее)."""
+        """Скрыть карту в трей (приложение остаётся в трее)."""
         hide = getattr(self.app, "hide_map_window", None)
         if callable(hide):
             hide()
@@ -809,158 +1442,51 @@ class MapWindow(QWidget):
             return
         super().keyPressEvent(event)
 
-    # ---------------------------------------------------------------- marks
-    def refresh_marks(self):
-        marks = self.app.storage.list_marks()
-        self.canvas.set_marks(marks)
-        if self.canvas.selected_mark_id is not None and not any(m.id == self.canvas.selected_mark_id for m in marks):
-            self.canvas.selected_mark_id = None
-        self._syncing = True
-        self.marks_list.clear()
-        for m in marks:
-            item = QListWidgetItem(f"◆  {m.title}  ·  {m.layer}")
-            item.setData(Qt.ItemDataRole.UserRole, m.id)
-            item.setForeground(QColor(m.color if QColor(m.color).isValid() else MARK_COLOR_DEFAULT))
-            item.setToolTip(m.note or m.title)
-            self.marks_list.addItem(item)
-            if m.id == self.canvas.selected_mark_id:
-                item.setSelected(True)
-                self.marks_list.setCurrentItem(item)
-        self._syncing = False
-        self._rebuild_layers(marks)
-        self._update_buttons()
-        self.canvas.update()
-
-    def _rebuild_layers(self, marks: List[Mark]):
-        layers = []
-        for m in marks:
-            if m.layer not in layers:
-                layers.append(m.layer)
-        self._syncing = True
-        self.layers_list.clear()
-        for layer in layers:
-            item = QListWidgetItem(layer)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Unchecked if layer in self.canvas.hidden_layers else Qt.CheckState.Checked)
-            item.setData(Qt.ItemDataRole.UserRole, layer)
-            self.layers_list.addItem(item)
-        self._syncing = False
-
-    def on_layer_item_changed(self, item: QListWidgetItem):
-        if self._syncing:
-            return
-        layer = item.data(Qt.ItemDataRole.UserRole)
-        if item.checkState() == Qt.CheckState.Checked:
-            self.canvas.hidden_layers.discard(layer)
-        else:
-            self.canvas.hidden_layers.add(layer)
-        self.app.storage.set_setting("hidden_layers", sorted(self.canvas.hidden_layers))
-        self.canvas.update()
-
-    def _mark_layers(self):
-        layers = []
-        for m in self.app.storage.list_marks():
-            if m.layer not in layers:
-                layers.append(m.layer)
-        return layers
-
-    def selected_mark_id(self) -> Optional[int]:
-        if self.canvas.selected_mark_id is not None:
-            return self.canvas.selected_mark_id
-        items = self.marks_list.selectedItems()
-        if items:
-            return int(items[0].data(Qt.ItemDataRole.UserRole))
-        return None
-
-    def _select_mark_in_list(self, mark_id: Optional[int]):
-        self._syncing = True
-        self.marks_list.clearSelection()
-        if mark_id is not None:
-            for i in range(self.marks_list.count()):
-                it = self.marks_list.item(i)
-                if it.data(Qt.ItemDataRole.UserRole) == mark_id:
-                    it.setSelected(True)
-                    self.marks_list.setCurrentItem(it)
-                    break
-        self._syncing = False
-
-    def on_mark_selected(self, mark_id: int):
-        if self._syncing:
-            return
-        self._select_mark_in_list(mark_id)
-        self._update_buttons()
-        mark = self.app.storage.get_mark(mark_id)
-        if mark is not None:
-            self.info_lbl.setText(
-                f"◆ {mark.title}\nСлой: {mark.layer} · X: {mark.x:.1f}, Y: {mark.y:.1f}"
-                + (f"\n{mark.note}" if mark.note else "")
-            )
-
-    def on_marks_selection_changed(self):
-        if self._syncing:
-            return
-        items = self.marks_list.selectedItems()
-        mark_id = int(items[0].data(Qt.ItemDataRole.UserRole)) if items else None
-        self.canvas.selected_mark_id = mark_id
-        self._update_buttons()
-        self.canvas.update()
-        if mark_id is not None:
-            mark = self.app.storage.get_mark(mark_id)
-            if mark is not None:
-                self.info_lbl.setText(
-                    f"◆ {mark.title}\nСлой: {mark.layer} · X: {mark.x:.1f}, Y: {mark.y:.1f}"
-                    + (f"\n{mark.note}" if mark.note else "")
-                )
-
-    def _update_buttons(self):
-        has = self.selected_mark_id() is not None
-        self.btn_edit.setEnabled(has)
-        self.btn_delete.setEnabled(has)
-        self.btn_center.setEnabled(has)
-
     # ---------------------------------------------------------------- search
     def on_search_changed(self, text: str):
         q = text.strip()
         self.result_list.clear()
         self.result_count_lbl.setText("")
         if not q:
-            self.result_list.hide()
             return
-        ql = q.lower()
-        for m in self.app.storage.list_marks():
-            if ql in m.title.lower() or ql in m.note.lower() or ql in m.layer.lower():
-                item = QListWidgetItem(f"◆  {m.title}  ·  слой «{m.layer}»")
-                item.setData(Qt.ItemDataRole.UserRole, ("mark", m.id))
-                item.setForeground(QColor(m.color if QColor(m.color).isValid() else MARK_COLOR_DEFAULT))
-                self.result_list.addItem(item)
         pd = self.app.points_db
         shapes_arr = getattr(pd, "shape_index", None)
         for idx in pd.search(q, limit=60):
             sh = int(shapes_arr[idx]) if shapes_arr is not None else 0
-            item = QListWidgetItem(f"{shape_glyph(sh)}  {pd.names[idx]}  ·  {pd.groups[idx]}")
+            icon_path = pd.icon_for_index(idx) if hasattr(pd, "icon_for_index") else None
+            glyph = "   " if icon_path else f"{shape_glyph(sh)}  "
+            line = f"{glyph}{pd.names[idx]}  ·  {pd.groups[idx]}"
+            if hasattr(pd, "is_underground") and pd.is_underground(idx):
+                line += f"  ·  подзем. {pd.floor_label(idx)}"
+            item = QListWidgetItem(QIcon(icon_path), line) if icon_path else QListWidgetItem(line)
             item.setData(Qt.ItemDataRole.UserRole, ("point", int(idx)))
             gi = int(pd.group_index[idx])
             colors = self.app.group_colors
             item.setForeground(QColor(*colors[gi % len(colors)]))
             self.result_list.addItem(item)
         self.result_count_lbl.setText(f"Найдено: {self.result_list.count()}")
-        self.result_list.setVisible(self.result_list.count() > 0)
 
     def on_result_clicked(self, item: QListWidgetItem):
-        kind, ident = item.data(Qt.ItemDataRole.UserRole)
-        if kind == "mark":
-            self._select_mark_in_list(ident)
-            self.canvas.selected_mark_id = ident
-            self.canvas.setFocus()
-            self.on_mark_selected(ident)
-            mark = self.app.storage.get_mark(ident)
-            if mark is not None:
-                self.canvas.center_on(mark.x, mark.y, scale=max(self.canvas.scale, 0.5))
-        else:
-            pd = self.app.points_db
-            self.canvas.highlight_point = (float(pd.px[ident]), float(pd.py[ident]))
-            self.canvas.center_on(float(pd.px[ident]), float(pd.py[ident]), scale=max(self.canvas.scale, 0.55))
-            self.on_point_picked(int(ident))
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not data:
+            return
+        kind, ident = data
+        if kind != "point":
+            return
+        idx = int(ident)
+        pd = self.app.points_db
+        self.canvas.setFocus()
+        is_ug = hasattr(pd, "is_underground") and pd.is_underground(idx)
+        linked = (not is_ug and hasattr(pd, "groups_for_index")
+                  and bool(pd.groups_for_index(idx)))
+        if not is_ug and not linked and self.canvas.underground_enabled:
+            self.canvas.set_underground_enabled(False)
+        self.canvas.highlight_point = (float(pd.px[idx]), float(pd.py[idx]))
+        # Выбор подземной метки или входа сам открывает нужный этаж/локацию.
+        self.canvas.set_context_point(idx)
+        self.canvas.center_on(float(pd.px[idx]), float(pd.py[idx]),
+                              scale=max(self.canvas.scale, 0.55))
+        self.on_point_picked(idx)
 
     def on_point_picked(self, point_idx: int):
         pd = self.app.points_db
@@ -968,23 +1494,28 @@ class MapWindow(QWidget):
         snap = self.app.service.get_snapshot()
         extra = ""
         if snap.has_position:
-            d = math.hypot(pd.px[point_idx] - snap.map_x, pd.py[point_idx] - snap.map_y) * self.app.mapdata.meters_per_px
+            d = math.hypot(pd.px[point_idx] - snap.map_x,
+                           pd.py[point_idx] - snap.map_y) * self.app.mapdata.meters_per_px
             extra = f"\nДо игрока: {d:.0f} м"
         shapes_arr = getattr(pd, "shape_index", None)
         sh = int(shapes_arr[point_idx]) if shapes_arr is not None else 0
-        self.info_lbl.setText(f"{shape_glyph(sh)} {name}\n{group}{extra}")
+        floor_line = ""
+        if hasattr(pd, "is_underground") and pd.is_underground(point_idx):
+            floor_line = f"\nПодземный этаж: {pd.floor_names[point_idx]}"
+        hidden_line = ""
+        if self.canvas._is_collected(point_idx):
+            hidden_line = ("\nМетка собрана (скрыта). Клик по ней при включённых "
+                           "«Скрытых метках» вернёт метку на карту.")
+        self.info_lbl.setText(
+            f"{shape_glyph(sh)} {name}\n{group}{floor_line}{extra}{hidden_line}"
+        )
 
     # ---------------------------------------------------------------- modes
-    def toggle_add_mode(self):
-        self.canvas.set_mode("normal" if self.canvas.mode == "add" else "add")
-        self.canvas.setFocus()
-
     def toggle_pick_mode(self):
         self.canvas.set_mode("normal" if self.canvas.mode == "pick" else "pick")
         self.canvas.setFocus()
 
     def on_mode_changed(self, mode: str):
-        self.btn_add.setText("Отмена" if mode == "add" else "Добавить метку")
         self.btn_pick.setText("Отмена" if mode == "pick" else "Указать мою позицию")
 
     def on_zoom_changed(self, scale: float):
@@ -994,62 +1525,43 @@ class MapWindow(QWidget):
         self.canvas.show_hoyolab = bool(checked)
         self.canvas.update()
 
-    # ---------------------------------------------------------------- actions
-    def edit_selected_mark(self):
-        mark_id = self.selected_mark_id()
-        if mark_id is not None:
-            self.app.edit_mark(mark_id)
-
-    def delete_selected_mark(self):
-        mark_id = self.selected_mark_id()
-        if mark_id is None:
-            return
-        mark = self.app.storage.get_mark(mark_id)
-        if mark is None:
-            return
-        ans = QMessageBox.question(
-            self, "Удалить метку", f"Удалить метку «{mark.title}»?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if ans == QMessageBox.StandardButton.Yes:
-            self.app.delete_mark(mark_id)
-
-    def center_on_selected_mark(self):
-        mark_id = self.selected_mark_id()
-        if mark_id is None:
-            return
-        mark = self.app.storage.get_mark(mark_id)
-        if mark is not None:
-            self.canvas.center_on(mark.x, mark.y, scale=max(self.canvas.scale, 0.45))
-
-    def export_marks(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Экспорт меток", "marks_export.json", "JSON (*.json)")
-        if path:
-            self.app.export_marks(path)
-
-    def import_marks(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Импорт меток", "", "JSON (*.json)")
-        if path:
-            self.app.import_marks(path)
+    def on_underground_changed(self, enabled: bool, floor):
+        if enabled and floor is not None:
+            self.info_lbl.setText(
+                f"Подземная карта: {floor.name}\n"
+                "Точки этажа показаны на подложке; значок справа переключает этажи. "
+                "Подземные этажи доступны только в окне карты (F9)."
+            )
+        elif enabled:
+            self.info_lbl.setText(
+                "Многоуровневая карта: выберите подземную локацию и этаж в панели справа.\n"
+                "Подземные этажи доступны только в окне карты (F9) — в игре привязка "
+                "идёт по наземной карте."
+            )
+        else:
+            self.info_lbl.setText(
+                "Карта Тейвата. Значок справа — подземные карты (только в окне F9)."
+            )
 
     # ---------------------------------------------------------------- info
-    def on_canvas_hover(self, mx: float, my: float, point_idx: Optional[int], mark: Optional[Mark]):
+    def on_canvas_hover(self, mx: float, my: float, point_idx: Optional[int]):
         parts = [f"X: {mx:.0f}  Y: {my:.0f}"]
         snap = self.app.service.get_snapshot()
         if snap.has_position:
             d = math.hypot(mx - snap.map_x, my - snap.map_y) * self.app.mapdata.meters_per_px
             parts.append(f"до игрока: {d:.0f} м")
         line = " · ".join(parts)
-        if mark is not None:
-            line = f"◆ {mark.title} [{mark.layer}] · {line}"
-            if mark.note:
-                line += f"\n{mark.note}"
-        elif point_idx is not None:
+        if point_idx is not None:
             pd = self.app.points_db
             shapes_arr = getattr(pd, "shape_index", None)
             sh = int(shapes_arr[point_idx]) if shapes_arr is not None else 0
-            line = f"{shape_glyph(sh)} {pd.names[point_idx]} ({pd.groups[point_idx]}) · {line}"
+            extra = ""
+            if hasattr(pd, "is_underground") and pd.is_underground(point_idx):
+                extra = f" · этаж {pd.floor_names[point_idx]}"
+            if self.canvas._is_collected(point_idx):
+                extra += " · собрана (клик — вернуть)"
+            line = f"{shape_glyph(sh)} {pd.names[point_idx]} ({pd.groups[point_idx]}){extra} · {line}"
         else:
-            line += "\nЛКМ — панорама · Колесо — зум · ПКМ — меню · 2×ЛКМ по метке — редактировать"
+            line += ("\nЛКМ — панорама · Колесо — зум · ПКМ — меню · "
+                     "значок справа — подземные карты")
         self.info_lbl.setText(line)

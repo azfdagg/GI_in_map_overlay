@@ -19,7 +19,9 @@ DEFAULT_SETTINGS = {
     "tracking": {
         "hz": 6.0,
         "minimap_k_default": 0.33,
-        "minimap_k_min": 0.18,
+        # В городах миникарта приближается: реальный масштаб около 0.13–0.15,
+        # поэтому нижняя граница должна его покрывать.
+        "minimap_k_min": 0.10,
         "minimap_k_max": 0.58,
         "minimap_k_step": 0.02,
         "search_radius": 6,
@@ -33,6 +35,11 @@ DEFAULT_SETTINGS = {
         "max_speed_mps": 28.0,
         "miss_uncertain": 3,
         "miss_lost": 10,
+        # при серии промахов (например, вход в город и смена масштаба миникарты)
+        # пробуем заново подобрать масштаб, не дожидаясь открытия карты
+        "retune_after_misses": 2,
+        "retune_cooldown": 0.6,
+        "retune_low_score": 0.52,
         "channel_weights": [0.50, 0.25, 0.25],
     },
     "calibration": {

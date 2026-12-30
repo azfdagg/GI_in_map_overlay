@@ -133,7 +133,7 @@ class HudWindow(QWidget):
         pl.setContentsMargins(8, 8, 8, 8)
         pl.setSpacing(6)
 
-        self.btn_map = QPushButton(f"Карта и метки  ·  {key_map}")
+        self.btn_map = QPushButton(f"Карта и точки  ·  {key_map}")
         self.btn_map.setObjectName("primary")
         self.btn_map.clicked.connect(app.toggle_map_window)
         pl.addWidget(self.btn_map)

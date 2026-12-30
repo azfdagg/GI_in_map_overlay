@@ -68,8 +68,13 @@ def paste_arrow(frame, arrow_sprite, cx, cy, scale=1.0, angle=35.0):
 
 
 def render_minimap_frame(map_bgr, px, py, k, cone_angle=40.0, cone_half_deg=38.0,
-                         arrow_sprite=None, arrow_angle=None, ui_icons=False):
-    """Синтетический кадр 1920x1080, где в области миникарты показана карта вокруг (px, py)."""
+                         arrow_sprite=None, arrow_angle=None, ui_icons=False,
+                         arrow_paste_angle=None):
+    """Синтетический кадр 1920x1080, где в области миникарты показана карта вокруг (px, py).
+
+    arrow_paste_angle — угол поворота спрайта для cv2.getRotationMatrix2D
+    (если задан, используется вместо старой формулы от arrow_angle).
+    """
     frame = np.full((H, W, 3), (96, 110, 78), np.uint8)  # условный «фон игры»
     g = GEOM
     R = g.radius
@@ -105,9 +110,12 @@ def render_minimap_frame(map_bgr, px, py, k, cone_angle=40.0, cone_half_deg=38.0
 
     # стрелка игрока в центре
     if arrow_sprite is not None:
-        if arrow_angle is None:
-            arrow_angle = cone_angle if cone_angle is not None else 0.0
-        paste_arrow(frame, arrow_sprite, g.cx, g.cy, scale=0.85, angle=-arrow_angle + 20.0)
+        if arrow_paste_angle is not None:
+            paste_arrow(frame, arrow_sprite, g.cx, g.cy, scale=0.85, angle=arrow_paste_angle)
+        else:
+            if arrow_angle is None:
+                arrow_angle = cone_angle if cone_angle is not None else 0.0
+            paste_arrow(frame, arrow_sprite, g.cx, g.cy, scale=0.85, angle=-arrow_angle + 20.0)
 
     # пара синтетических UI-иконок на миникарте
     if ui_icons:
