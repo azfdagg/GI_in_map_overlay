@@ -15,6 +15,7 @@ from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import QWidget
 
+from .badges import draw_level_badge
 from .markers import draw_marker
 
 GWL_EXSTYLE = -20
@@ -159,6 +160,98 @@ class MinimapOverlay(QWidget):
         super().showEvent(event)
         self._apply_click_through()
 
+    # ------------------------------------------------------- floor / sync
+    @staticmethod
+    def sync_state(snap) -> str:
+        """Состояние синхронизации трекинга: ok / weak / lost."""
+        status = str(getattr(snap, "status", "") or "")
+        try:
+            conf = float(getattr(snap, "confidence", 1.0) or 0.0)
+        except (TypeError, ValueError):
+            conf = 0.0
+        if status == "tracking" and conf >= 0.25:
+            return "ok"
+        if status in ("tracking", "uncertain"):
+            return "weak"
+        return "lost"
+
+    def floor_badge_info(self, snap):
+        """Текст и статус для плашки уровня над игровой мини-картой."""
+        if snap is None:
+            return None
+        try:
+            fid = int(getattr(snap, "underground_floor_id", 0) or 0)
+        except (TypeError, ValueError):
+            fid = 0
+        in_ug = bool(getattr(snap, "in_underground", False))
+        if fid <= 0 and not in_ug:
+            return None
+        name = str(getattr(snap, "underground_name", "") or "").strip()
+        if not name:
+            name = f"Этаж {fid}" if fid > 0 else "Подземелье"
+        if len(name) > 32:
+            name = name[:31] + "…"
+        return {
+            "text": name,
+            "floor_id": int(fid),
+            "sync": self.sync_state(snap),
+        }
+
+    def _draw_floor_badge(self, p: QPainter, cx: float, cy: float,
+                          radius: float, scale: float):
+        info = self.floor_badge_info(self._snap)
+        if info is None:
+            return
+        sync = info["sync"]
+        dot_col = {
+            "ok": QColor("#3ddc84"),
+            "weak": QColor("#ffc43d"),
+            "lost": QColor("#8794a6"),
+        }.get(sync, QColor("#8794a6"))
+        status_text = {
+            "ok": "синхр.",
+            "weak": "слабая",
+            "lost": "нет связи",
+        }.get(sync, "")
+        p.save()
+        f = p.font()
+        f.setPixelSize(max(9, int(round(12.0 * scale))))
+        f.setBold(True)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        name = info["text"]
+        tw_name = fm.horizontalAdvance(name)
+        tw_status = fm.horizontalAdvance(status_text)
+        pad = 8.0 * scale
+        dot_r = max(3.0, 4.0 * scale)
+        gap = 6.0 * scale
+        w = pad + dot_r * 2 + gap + tw_name + (gap + tw_status if status_text else 0) + pad
+        h = max(18.0 * scale, fm.height() + 7.0 * scale)
+        x = cx - w / 2.0
+        y = cy + radius + 8.0 * scale
+        x = max(4.0, min(float(self.width()) - w - 4.0, x))
+        y = max(4.0, min(float(self.height()) - h - 4.0, y))
+        rect = QRectF(x, y, w, h)
+        path = QPainterPath()
+        path.addRoundedRect(rect, h / 2.0, h / 2.0)
+        p.fillPath(path, QColor(10, 15, 22, 218))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(77, 184, 255, 120), 1.1))
+        p.drawPath(path)
+        dx = x + pad + dot_r
+        dy = y + h / 2.0
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(dot_col)
+        p.drawEllipse(QPointF(dx, dy), dot_r, dot_r)
+        tx = dx + dot_r + gap
+        baseline = dy + (fm.ascent() - fm.descent()) / 2.0
+        p.setPen(QColor("#e6edf3"))
+        p.drawText(QPointF(tx, baseline), name)
+        if status_text:
+            p.setPen(dot_col)
+            p.drawText(QPointF(tx + tw_name + gap, baseline), status_text)
+        p.restore()
+
     # -------------------------------------------------------------- paint
     def _icon_for_label(self, label_id: int):
         key = int(label_id)
@@ -191,9 +284,6 @@ class MinimapOverlay(QWidget):
             return
         if getattr(snap, "map_open", False):
             return
-        pd, idx = self._marker_indices()
-        if pd is None or idx is None:
-            return
         w, h = float(self.width()), float(self.height())
         if w < 8 or h < 8:
             return
@@ -209,6 +299,14 @@ class MinimapOverlay(QWidget):
 
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # Плашка текущего этажа и индикатор синхронизации — даже если
+        # поблизости нет видимых меток.
+        self._draw_floor_badge(p, cx, cy, radius, scale)
+
+        pd, idx = self._marker_indices()
+        if pd is None or idx is None:
+            p.end()
+            return
         circle = QPainterPath()
         circle.addEllipse(QPointF(cx, cy), radius, radius)
         p.save()
@@ -283,7 +381,7 @@ class MinimapOverlay(QWidget):
                             outline=QColor(8, 12, 18, 220), outline_width=1.3)
             p.restore()
             if has_levels:
-                _draw_level_badge(p, sx + icon_size * 0.30, sy + icon_size * 0.30,
-                                  badge_r, same_level)
+                draw_level_badge(p, sx + icon_size * 0.32, sy + icon_size * 0.32,
+                                 badge_r * 1.35, same_level)
         p.restore()
         p.end()

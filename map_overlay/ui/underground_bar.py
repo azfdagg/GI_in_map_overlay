@@ -255,12 +255,18 @@ class UndergroundBar(QWidget):
             self._updating = False
         self.refresh_geometry()
 
+    def _strip_wanted(self) -> bool:
+        # Не зависим от isVisible(): пока родитель (холст/окно) ещё не показан,
+        # strip формально невидим, но геометрию кнопок всё равно надо считать
+        # правильно, иначе кнопки этажей и «↩» накладываются друг на друга.
+        return bool(self.btn_toggle.isChecked()) and bool(self._has_floors)
+
     def set_enabled_state(self, enabled: bool):
         enabled = bool(enabled)
         self.btn_toggle.setChecked(enabled)
         # Полноразмерная панель с поиском больше не показывается.
         self.panel.setVisible(False)
-        self.strip.setVisible(enabled and self._has_floors)
+        self.strip.setVisible(self._strip_wanted())
         self.refresh_geometry()
 
     def set_multi_level(self, enabled: bool):
@@ -313,7 +319,9 @@ class UndergroundBar(QWidget):
             self.floor_caption.setVisible(False)
         finally:
             self._updating = False
-        self.strip.setVisible(bool(self.btn_toggle.isChecked()) and self._has_floors)
+        self.strip.setVisible(self._strip_wanted())
+        if self.strip.layout() is not None:
+            self.strip.layout().activate()
         self.refresh_geometry()
 
     def set_active_floor(self, floor_id: Optional[int]):
@@ -336,13 +344,15 @@ class UndergroundBar(QWidget):
         # старую панель никогда не размещаем
         self.panel.setVisible(False)
 
-        strip_visible = self.strip.isVisible()
+        strip_visible = self._strip_wanted()
         if strip_visible:
-            if self.strip.layout() is not None:
-                self.strip.layout().activate()
-            hint = self.strip.sizeHint()
-            sw = max(46, int(hint.width()))
-            sh = max(40, int(hint.height()))
+            # Геометрию считаем сами (а не по sizeHint/isVisible): у скрытого
+            # родителя sizeHint раскладки может быть устаревшим/нулевым.
+            n = len(self._floor_buttons)
+            # 1px рамка + 5px отступы: кнопка 36px -> ширина 1+5+36+5+1 = 48.
+            sw = 48
+            # 1+5 + n*28 + (n-1)*4 + 4 + 24 + 5+1
+            sh = 12 + n * 28 + max(0, n - 1) * 4 + 4 + 24
             total_w = max(toggle, sw)
             total_h = toggle + 6 + sh
             x = max(0, int(self._canvas_w - total_w - margin))
@@ -350,6 +360,17 @@ class UndergroundBar(QWidget):
             self.setGeometry(x, y, total_w, total_h)
             self.btn_toggle.move((total_w - toggle) // 2, 0)
             self.strip.setGeometry((total_w - sw) // 2, toggle + 6, sw, sh)
+            # Раскладываем кнопки явно: QLayout у скрытого/только что
+            # показанного родителя может применить геометрию с задержкой, и
+            # тогда кнопки этажей и «↩» на миг (или до следующего layout)
+            # накладываются в одной точке.
+            fy = 6
+            for btn in self._floor_buttons.values():
+                btn.setGeometry(6, fy, 36, 28)
+                fy += 28 + 4
+            self.btn_surface_compact.setGeometry(7, fy, 34, 24)
+            self.strip.raise_()
+            self.btn_toggle.raise_()
         else:
             x = max(0, int(self._canvas_w - toggle - margin))
             y = max(0, int((self._canvas_h - toggle) // 2))

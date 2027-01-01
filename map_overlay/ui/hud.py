@@ -39,11 +39,14 @@ class HudWindow(QWidget):
     """Компактная панель поверх игры: статус, радар, ближайшие цели, меню, подсказки."""
 
     WIDTH = 316
+    WIDTH_ECONOMY = 262
 
     def __init__(self, app):
         super().__init__()
         self.app = app
         self.interactive_mode = False
+        self.economy_mode = bool(getattr(app, "economy_mode", False))
+        self._syncing_modes = False
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -67,6 +70,7 @@ class HudWindow(QWidget):
         # --- статус -----------------------------------------------------------
         status_card = QFrame()
         status_card.setObjectName("card")
+        self.status_card = status_card
         sl = QVBoxLayout(status_card)
         sl.setContentsMargins(10, 8, 10, 8)
         sl.setSpacing(3)
@@ -91,6 +95,7 @@ class HudWindow(QWidget):
         # --- радар ------------------------------------------------------------
         radar_card = QFrame()
         radar_card.setObjectName("card")
+        self.radar_card = radar_card
         rl = QVBoxLayout(radar_card)
         rl.setContentsMargins(8, 8, 8, 8)
         self.radar = RadarWidget(app.mapdata)
@@ -100,6 +105,7 @@ class HudWindow(QWidget):
         # --- ближайшие цели ---------------------------------------------------
         list_card = QFrame()
         list_card.setObjectName("card")
+        self.list_card = list_card
         ll = QVBoxLayout(list_card)
         ll.setContentsMargins(10, 8, 10, 8)
         self.list_lbl = QLabel("Ожидание привязки…")
@@ -142,6 +148,26 @@ class HudWindow(QWidget):
         self.btn_filters.clicked.connect(app.open_filters)
         pl.addWidget(self.btn_filters)
 
+        self.btn_ug_track = QPushButton("Подземные карты в игре: вкл")
+        self.btn_ug_track.setCheckable(True)
+        self.btn_ug_track.setToolTip(
+            "Автоматически отслеживать подземные карты уровней в игре.\n"
+            "Вкл.: если на карте мира справа была панель этажей или синие значки "
+            "слоёв, после выхода с карты трекинг идёт по подземному этажу.\n"
+            "Выкл.: трекинг только по наземной карте Тейвата."
+        )
+        self.btn_ug_track.toggled.connect(self._on_ug_track_toggled)
+        pl.addWidget(self.btn_ug_track)
+
+        self.btn_economy = QPushButton("Экономный режим")
+        self.btn_economy.setCheckable(True)
+        self.btn_economy.setToolTip(
+            "Переключить HUD между компактным «экономным» режимом "
+            "(без радара и длинных подсказок) и обычным интерфейсом."
+        )
+        self.btn_economy.toggled.connect(self._on_economy_toggled)
+        pl.addWidget(self.btn_economy)
+
         self.btn_undo = QPushButton("Отменить последний сбор")
         self.btn_undo.clicked.connect(app.undo_last_collect)
         pl.addWidget(self.btn_undo)
@@ -165,7 +191,8 @@ class HudWindow(QWidget):
         root.addStretch(1)
 
         self.move(14, 300)
-        self._fit_height()
+        self.sync_mode_buttons()
+        self.set_economy_mode(self.economy_mode)
         self.set_click_through(True)
 
     # ---------------------------------------------------------------- geometry
@@ -186,6 +213,9 @@ class HudWindow(QWidget):
         if root is not None:
             root.setGeometry(self.rect())
 
+    def _target_width(self) -> int:
+        return int(self.WIDTH_ECONOMY if self.economy_mode else self.WIDTH)
+
     def _fit_height(self):
         """Подогнать высоту окна HUD под содержимое с учётом heightForWidth."""
         root = getattr(self, "root", None)
@@ -193,7 +223,9 @@ class HudWindow(QWidget):
         if layered is None:
             return
         layered.activate()
-        w = int(self.WIDTH)
+        w = int(self._target_width())
+        if self.width() != w:
+            self.setFixedWidth(w)
         h = layered.totalHeightForWidth(w)
         if h is None or h < 0:
             h = layered.sizeHint().height()
@@ -215,6 +247,53 @@ class HudWindow(QWidget):
     def set_targets(self, html: str):
         self.list_lbl.setText(html)
         self._fit_height()
+
+    # -------------------------------------------------------------- modes
+    def sync_mode_buttons(self):
+        """Синхронизировать подписи/галочки кнопок режимов с состоянием приложения."""
+        was = self._syncing_modes
+        self._syncing_modes = True
+        try:
+            econ = bool(getattr(self.app, "economy_mode", False))
+            ug = bool(getattr(self.app, "ug_tracking_enabled", True))
+            self.btn_economy.setChecked(econ)
+            self.btn_economy.setText(
+                "Экономный режим: вкл" if econ else "Экономный режим: выкл"
+            )
+            self.btn_ug_track.setChecked(ug)
+            self.btn_ug_track.setText(
+                "Подземные карты в игре: вкл" if ug else "Подземные карты в игре: выкл"
+            )
+        finally:
+            self._syncing_modes = was
+
+    def set_economy_mode(self, enabled: bool):
+        """Компактный «экономный» HUD: скрывает радар и строку горячих клавиш."""
+        self.economy_mode = bool(enabled)
+        if hasattr(self, "radar_card"):
+            self.radar_card.setVisible(not self.economy_mode)
+        if hasattr(self, "keys_lbl"):
+            self.keys_lbl.setVisible(not self.economy_mode)
+        self.sync_mode_buttons()
+        self._fit_height()
+
+    def _on_economy_toggled(self, checked: bool):
+        if self._syncing_modes:
+            return
+        setter = getattr(self.app, "set_economy_mode", None)
+        if callable(setter):
+            setter(bool(checked))
+        else:
+            self.set_economy_mode(bool(checked))
+
+    def _on_ug_track_toggled(self, checked: bool):
+        if self._syncing_modes:
+            return
+        setter = getattr(self.app, "set_underground_tracking", None)
+        if callable(setter):
+            setter(bool(checked))
+        else:
+            self.sync_mode_buttons()
 
     # ------------------------------------------------------------ click-through
     def _apply_style(self):

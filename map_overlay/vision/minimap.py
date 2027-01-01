@@ -21,7 +21,6 @@ from typing import Optional, Tuple
 
 import cv2
 import numpy as np
-from numpy.lib.stride_tricks import sliding_window_view
 
 
 @dataclass
@@ -191,23 +190,45 @@ class MinimapLocalizer:
         return cv2.copyMakeBorder(roi, top, bottom, left, right, cv2.BORDER_REPLICATE)
 
     def _ncc(self, roi_feat: np.ndarray, tpl: Template) -> np.ndarray:
+        """Взвешенная masked NCC по всем сдвигам ROI (быстро, через matchTemplate).
+
+        Раньше здесь был ``sliding_window_view`` + ``einsum`` по всем
+        пикселям маски: на подземном этаже с большим ``ratio`` (масштаб
+        подложки к мировой карте) один вызов занимал ~0.2 с, из-за чего
+        подбор масштаба и трекинг «зависали» на десятки секунд. Формула та
+        же самая: ковариация и дисперсия окна считаются через свёртку
+        OpenCV (``TM_CCORR``) по маске, что в десятки раз быстрее.
+        """
         side = tpl.side
         ny = roi_feat.shape[1] - side + 1
         nx = roi_feat.shape[2] - side + 1
         total = np.zeros((ny, nx), dtype=np.float32)
         mask = tpl.mask
+        n_mask = float(max(1, int(mask.sum())))
+        mask_f = np.ascontiguousarray(mask, dtype=np.float32)
         for c in range(3):
             wgt = float(self.weights[c])
             if wgt <= 0.0:
                 continue
-            tc = tpl.feat[c][mask]
-            tn = float(np.sqrt(np.dot(tc, tc))) + 1e-6
-            win = sliding_window_view(roi_feat[c], (side, side))
-            vals = win[..., mask]                       # (ny, nx, N)
-            vals = vals - vals.mean(axis=-1, keepdims=True)
-            cov = np.einsum("...k,k->...", vals, tc)
-            wn = np.sqrt(np.einsum("...k,...k->...", vals, vals)) + 1e-3
-            total += wgt * (cov / (wn * tn)).astype(np.float32)
+            tc = np.ascontiguousarray(tpl.feat[c], dtype=np.float32)
+            tn = float(np.sqrt(np.dot(tc.ravel(), tc.ravel()))) + 1e-6
+            r = np.ascontiguousarray(roi_feat[c], dtype=np.float32)
+            # tc уже центрирован по маске и равен нулю вне маски, поэтому
+            # cov = sum((r - mean_r) * tc) = sum(r * tc).
+            cov = cv2.matchTemplate(r, tc, cv2.TM_CCORR)
+            s1 = cv2.matchTemplate(r, mask_f, cv2.TM_CCORR)
+            s2 = cv2.matchTemplate(r * r, mask_f, cv2.TM_CCORR)
+            var_w = s2 - (s1 * s1) / n_mask
+            # На почти однотонных окнах (фон/край подложки) разность
+            # s2 - s1^2/N в float32 даёт шум, который при делении на
+            # маленький корень превращается в ложный пик корреляции.
+            # Такие окна считаем нулевыми (в старой формуле zero-mean
+            # окно тоже давало ровно 0).
+            good = var_w > (1e-6 * np.maximum(s2, 0.0) + 1e-9)
+            wn = np.sqrt(np.maximum(var_w, 0.0)) + 1e-3
+            sc = np.where(good, cov / (wn * tn), 0.0)
+            sc = np.clip(sc, -1.0, 1.0).astype(np.float32)
+            total += wgt * sc
         return total
 
     def match(self, pred_x: float, pred_y: float, tpl: Template, search: int) -> Optional[MatchResult]:

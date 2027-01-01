@@ -154,6 +154,8 @@ class OverlayApp(QObject):
 
         self.active_types = self._load_filters()
         self.target_layer = self._load_target_layer()
+        self.economy_mode = self._load_bool_setting("economy_mode", False)
+        self.ug_tracking_enabled = self._load_bool_setting("ug_tracking", True)
         self.filtered_idx = np.zeros(0, dtype=np.int64)
         self.collected_ids = set()
         self.rebuild_filtered()
@@ -199,6 +201,9 @@ class OverlayApp(QObject):
         self.timer.start(50)  # 20 Гц: HUD и обработка горячих клавиш
         self.qt_app.aboutToQuit.connect(self._cleanup)
         self.service.start()
+        if not self.ug_tracking_enabled:
+            self.service.set_underground_tracking(False)
+        self.hud.set_economy_mode(self.economy_mode)
 
     # ------------------------------------------------------------------- tray
     def _setup_tray(self):
@@ -275,6 +280,125 @@ class OverlayApp(QObject):
             print(f"[app] Не удалось сохранить {FILTERS_FILE}: {exc}")
 
     TARGET_LAYERS = ("all", "surface", "underground")
+
+    def _load_bool_setting(self, key: str, default: bool = False) -> bool:
+        try:
+            val = self.storage.get_setting(key, default)
+        except Exception:
+            return bool(default)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(val)
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on", "да", "вкл")
+        return bool(default)
+
+    def _save_bool_setting(self, key: str, value: bool):
+        try:
+            self.storage.set_setting(key, bool(value))
+        except Exception:
+            pass
+
+    def set_economy_mode(self, enabled: bool, source: str = "ui") -> bool:
+        """Переключатель «экономный режим» (компактный HUD) / обычный."""
+        enabled = bool(enabled)
+        if enabled == getattr(self, "economy_mode", False):
+            return False
+        self.economy_mode = enabled
+        self._save_bool_setting("economy_mode", enabled)
+        hud = getattr(self, "hud", None)
+        if hud is not None and hasattr(hud, "set_economy_mode"):
+            hud.set_economy_mode(enabled)
+        self._set_app_notice(
+            "Экономный режим: включён (компактный HUD)" if enabled
+            else "Экономный режим: выключен (обычный интерфейс)", 2.5)
+        return True
+
+    def toggle_economy_mode(self) -> bool:
+        return self.set_economy_mode(not getattr(self, "economy_mode", False))
+
+    def set_underground_tracking(self, enabled: bool, source: str = "ui") -> bool:
+        """Вкл/выкл отслеживание подземных карт уровней в игре."""
+        enabled = bool(enabled)
+        if enabled == getattr(self, "ug_tracking_enabled", True):
+            return False
+        self.ug_tracking_enabled = enabled
+        self._save_bool_setting("ug_tracking", enabled)
+        svc = getattr(self, "service", None)
+        if svc is not None and hasattr(svc, "set_underground_tracking"):
+            svc.set_underground_tracking(enabled)
+        self._set_app_notice(
+            "Отслеживание подземных карт уровней включено" if enabled
+            else "Отслеживание подземных карт уровней выключено", 2.5)
+        hud = getattr(self, "hud", None)
+        if hud is not None and hasattr(hud, "sync_mode_buttons"):
+            hud.sync_mode_buttons()
+        return True
+
+    def set_tracking_underground_floor(self, floor_id: int):
+        """Выбрать этаж для трекинга в игре (0 — авторежим)."""
+        svc = getattr(self, "service", None)
+        if svc is not None and hasattr(svc, "set_underground_floor"):
+            svc.set_underground_floor(int(floor_id or 0))
+        if floor_id:
+            self._set_app_notice(
+                f"Трекинг в игре переключён на выбранный подземный этаж (id {int(floor_id)})", 3.0)
+        else:
+            self._set_app_notice("Трекинг в игре: авторежим по карте", 2.5)
+
+    def mark_point_collected(self, point_idx: int, source: str = "map") -> bool:
+        """Отметить точку HoYoLAB на полной карте (F9) как собранную."""
+        pd = self.points_db
+        try:
+            i = int(point_idx)
+            pid = int(pd.ids[i])
+        except (TypeError, ValueError, IndexError):
+            return False
+        try:
+            self.storage.mark_collected(pid, pd.names[i], pd.groups[i])
+        except Exception as exc:
+            print(f"[map] Не удалось отметить точку id={pid}: {exc}")
+            return False
+        self.last_collected_id = pid
+        self.last_collect_time = time.time()
+        self.rebuild_filtered()
+        name = pd.names[i]
+        self._set_app_notice(f"Точка отмечена собранной: {name}", 3.0)
+        print(f"[map] Отмечена собранная точка {name} id={pid}")
+        self._after_collect_changed()
+        return True
+
+    def toggle_point_collected(self, point_idx: int) -> bool:
+        """Отметить точку собранной или вернуть её на карту (если уже собрана)."""
+        pd = self.points_db
+        try:
+            i = int(point_idx)
+            pid = int(pd.ids[i])
+        except (TypeError, ValueError, IndexError):
+            return False
+        try:
+            collected = int(pid) in {int(x) for x in (self.collected_ids or ())}
+        except Exception:
+            collected = False
+        if collected:
+            return bool(self.restore_collected(pid))
+        return bool(self.mark_point_collected(i))
+
+    def _after_collect_changed(self):
+        map_win = getattr(self, "map_win", None)
+        if map_win is not None:
+            canvas = getattr(map_win, "canvas", None)
+            if canvas is not None:
+                canvas.update()
+            if hasattr(map_win, "on_collected_changed"):
+                map_win.on_collected_changed()
+        hud = getattr(self, "hud", None)
+        if hud is not None and hasattr(self, "service"):
+            try:
+                self._update_hud(self.service.get_snapshot(), refresh_targets=True)
+            except Exception:
+                pass
 
     def _load_target_layer(self) -> str:
         try:
@@ -494,6 +618,11 @@ class OverlayApp(QObject):
             sub = detail
             extra = [x for x in (notice, app_notice) if x]
 
+        if getattr(snap, "in_underground", False):
+            ug_name = getattr(snap, "underground_name", "") or (
+                f"этаж {int(getattr(snap, 'underground_floor_id', 0) or 0)}"
+            )
+            extra.append(f"Подземный трекинг: {ug_name}")
         if snap.status not in ("no_window",) and snap.using_fallback and not snap.window_found:
             extra.append("⚠ Окно GenshinImpact.exe не найдено — снимаю экран целиком (fallback).")
         if extra:
@@ -551,8 +680,9 @@ class OverlayApp(QObject):
                         break
                 far_order = np.asarray(picked_local, dtype=np.int64)
 
-        shown_near = near_order[:MAX_NEAR_TARGETS]
-        shown_far = far_order[:MAX_FAR_TARGETS]
+        econ = bool(getattr(self, "economy_mode", False))
+        shown_near = near_order[:(2 if econ else MAX_NEAR_TARGETS)]
+        shown_far = far_order[:(2 if econ else MAX_FAR_TARGETS)]
         near_count = int(len(near_order))
 
         def point_line(j: int) -> str:
@@ -722,15 +852,22 @@ class OverlayApp(QObject):
         name = pd.names[idx] if idx is not None and hasattr(pd, "names") else f"id={pid}"
         print(f"[loot] Метка возвращена (сбор отменён): {name} id={pid}")
         self._set_app_notice(f"Метка возвращена на карту: {name}", 3.0)
-        map_win = getattr(self, "map_win", None)
-        if map_win is not None and getattr(map_win, "canvas", None) is not None:
-            map_win.canvas.update()
-        hud = getattr(self, "hud", None)
-        if hud is not None and hasattr(hud, "set_targets") and hasattr(self, "service"):
+        after = getattr(self, "_after_collect_changed", None)
+        if callable(after):
             try:
-                self._update_hud(self.service.get_snapshot(), refresh_targets=True)
+                after()
             except Exception:
                 pass
+        else:
+            map_win = getattr(self, "map_win", None)
+            if map_win is not None and getattr(map_win, "canvas", None) is not None:
+                map_win.canvas.update()
+            hud = getattr(self, "hud", None)
+            if hud is not None and hasattr(hud, "set_targets") and hasattr(self, "service"):
+                try:
+                    self._update_hud(self.service.get_snapshot(), refresh_targets=True)
+                except Exception:
+                    pass
         return True
 
     # -------------------------------------------------------------- filters

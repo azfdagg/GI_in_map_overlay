@@ -20,6 +20,7 @@ from ..shapes import shape_glyph
 from .category_panel import CategoryFilterPanel
 from .markers import draw_marker
 from .theme import WINDOW_QSS
+from .badges import draw_level_badge
 from .underground_bar import UndergroundBar, make_layers_icon
 
 MIN_SCALE = 0.10
@@ -110,6 +111,8 @@ class MapCanvas(QWidget):
         self._overlay_cache: "OrderedDict[int, QPixmap]" = OrderedDict()
         self._icon_cache = {}
         self._surface_view: Optional[Tuple[float, float, float]] = None
+        self._cave_cache: Optional[List[Tuple[int, str, float, float]]] = None
+        self._selected_cave_gid: Optional[int] = None
 
         # Скрытые (собранные) метки: показываются полупрозрачными, клик возвращает метку.
         self.show_hidden = bool(self._stored_setting("show_hidden", False))
@@ -291,6 +294,120 @@ class MapCanvas(QWidget):
                 best_d = d
                 best_gid = g.id
         return best_gid
+
+    # ------------------------------------------------------ слой «только подземные»
+    def _is_underground_layer(self) -> bool:
+        return getattr(self.app, "target_layer", "all") == "underground"
+
+    def cave_markers(self) -> List[Tuple[int, str, float, float]]:
+        """Все подземные локации (пещеры) в координатах наземной карты.
+
+        Возвращает список ``(group_id, название, map_x, map_y)``. Точка входа
+        берётся из ``entrance_x/entrance_y`` группы, а если её нет — центр
+        подложки этажа по умолчанию.
+        """
+        if self._cave_cache is not None:
+            return self._cave_cache
+        ud = self._ud()
+        out: List[Tuple[int, str, float, float]] = []
+        if ud is not None and getattr(ud, "groups", None):
+            md = self.mapdata
+            for g in ud.groups:
+                if not g.floors:
+                    continue
+                hx, hy = float(g.entrance_x), float(g.entrance_y)
+                if hx == 0.0 and hy == 0.0:
+                    f = g.default_floor()
+                    if f is None:
+                        continue
+                    hx = (float(f.lx) + float(f.rx)) * 0.5
+                    hy = (float(f.ly) + float(f.ry)) * 0.5
+                try:
+                    mx, my = md.hoyolab_to_map(hx, hy)
+                except Exception:
+                    continue
+                out.append((int(g.id), g.title, float(mx), float(my)))
+        self._cave_cache = out
+        return out
+
+    def cave_at(self, pos: QPointF) -> Optional[int]:
+        """group_id пещеры под курсором (только в слое «Только подземные»)."""
+        if not self._is_underground_layer() or self._active_floor() is not None:
+            return None
+        mx, my = self.screen_to_map(pos)
+        r_map = 13.0 / max(1e-6, float(self.scale))
+        r2 = r_map * r_map
+        best = None
+        best_d = r2
+        for gid, _title, cx, cy in self.cave_markers():
+            d2 = (cx - mx) ** 2 + (cy - my) ** 2
+            if d2 <= best_d:
+                best_d = d2
+                best = int(gid)
+        return best
+
+    def select_cave(self, group_id: int) -> bool:
+        """Выделить пещеру и показать кнопку «Войти в эту пещеру»."""
+        ud = self._ud()
+        g = ud.group(group_id) if ud is not None else None
+        if g is None:
+            return False
+        self._selected_cave_gid = int(g.id)
+        for gid, _title, mx, my in self.cave_markers():
+            if gid == int(g.id):
+                self.highlight_point = (mx, my)
+                break
+        self._context_group_id = int(g.id)
+        title = g.title
+        if len(title) > 34:
+            title = title[:33] + "…"
+        suffix = f" ({len(g.floors)} эт.)" if len(g.floors) > 1 else ""
+        self.btn_underground_ctx.setText(f"Войти в эту пещеру: {title}{suffix}")
+        self.btn_underground_ctx.setVisible(self.mode == "normal")
+        self.btn_underground_ctx.adjustSize()
+        self._place_overlays()
+        self.update()
+        win = getattr(self, "win", None)
+        if win is not None and hasattr(win, "on_cave_selected"):
+            win.on_cave_selected(int(g.id))
+        return True
+
+    def _draw_cave_markers(self, p: QPainter, vx0: float, vy0: float,
+                           vx1: float, vy1: float):
+        markers = self.cave_markers()
+        if not markers:
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pad = 14.0 / max(1e-6, float(self.scale))
+        visible = [m for m in markers
+                   if vx0 - pad <= m[2] <= vx1 + pad and vy0 - pad <= m[3] <= vy1 + pad]
+        if not visible:
+            return
+        show_labels = len(visible) <= 60 and self.scale >= 0.24
+        f = p.font()
+        f.setPointSizeF(8.0)
+        p.setFont(f)
+        for gid, title, mx, my in visible:
+            sp = self.map_to_screen(mx, my)
+            sx, sy = float(sp.x()), float(sp.y())
+            selected = (gid == self._selected_cave_gid)
+            r = 9.5 if selected else 7.0
+            p.setPen(QPen(QColor(255, 255, 255, 235) if selected else QColor(8, 12, 18, 230),
+                          2.0 if selected else 1.4))
+            p.setBrush(QColor("#ffd166") if selected else QColor("#2f9bff"))
+            p.drawEllipse(QPointF(sx, sy), r, r)
+            # арочный значок пещеры внутри маркера
+            p.setPen(QPen(QColor(10, 15, 22, 235), 1.8))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawArc(QRectF(sx - r * 0.45, sy - r * 0.42, r * 0.9, r * 0.95),
+                      0, 180 * 16)
+            if selected or show_labels:
+                name = title if len(title) <= 24 else title[:23] + "…"
+                tx, ty = sx + r + 4.0, sy + 3.0
+                p.setPen(QColor(0, 0, 0, 215))
+                p.drawText(QPointF(tx + 1, ty + 1), name)
+                p.setPen(QColor("#dff1ff") if selected else QColor(226, 237, 248, 235))
+                p.drawText(QPointF(tx, ty), name)
 
     def _bar_sync(self):
         ud = self._ud()
@@ -505,6 +622,7 @@ class MapCanvas(QWidget):
         """
         self.selected_point_idx = point_idx
         self._context_group_id = None
+        self._selected_cave_gid = None
         ud = self._ud()
         pd = self.app.points_db
         if ud is None or point_idx is None or not hasattr(pd, "groups_for_index"):
@@ -546,6 +664,7 @@ class MapCanvas(QWidget):
 
     def canvas_clear_context(self):
         self._context_group_id = None
+        self._selected_cave_gid = None
         self.btn_underground_ctx.hide()
 
     def _active_floor(self):
@@ -654,11 +773,12 @@ class MapCanvas(QWidget):
     def visible_point_layers(self):
         """Индексы точек для отрисовки: (выбранные цели, базовые значки).
 
-        На наземной карте подземные точки скрыты (как на официальной карте);
-        исключение — многоуровневый режим, где активные подземные цели видны на
-        обзоре. На выбранном подземном этаже показываются выбранные категории
-        как цели с подписями, базовые значки (ТП/статуи/подземелья) и входы
-        этого этажа.
+        На наземной карте показываются выбранные цели, в том числе подземные
+        (их отбирает «слой целей»: все / только надземные / только подземные);
+        выход из многоуровневого режима синей кнопкой слоёв значки других
+        уровней не убирает. На выбранном подземном этаже показываются
+        выбранные категории как цели с подписями, базовые значки
+        (ТП/статуи/подземелья) и входы этого этажа.
         """
         pd = self.app.points_db
         active_types = getattr(self.app, "active_types", None) or ()
@@ -743,16 +863,15 @@ class MapCanvas(QWidget):
                 collected_arr = np.fromiter((int(x) for x in collected), dtype=np.int64)
                 base = base[~np.isin(np.asarray(ids)[base], collected_arr)]
 
-        # Скрываем подземные точки на наземной карте (HoYoLAB-стиль): в обычном
-        # режиме они не показываются даже при фильтре «Только подземные».
+        # Базовые значки (ТП/статуи/подземелья) на наземном обзоре — только
+        # надземные. А выбранные цели (active) не прячем по уровню: при
+        # выходе из многоуровневого режима синей кнопкой слоёв значки других
+        # уровней остаются на карте, а фильтрует их «слой целей»
+        # (active уже отфильтрован контроллером по target_layer).
         ug = getattr(pd, "underground", None)
-        if ug is not None:
+        if ug is not None and len(base) > 0:
             ug_arr = np.asarray(ug, dtype=bool)
-            keep_active_ug = bool(self.multi_level_mode)
-            if len(active) > 0 and not keep_active_ug:
-                active = active[~ug_arr[active]]
-            if len(base) > 0:
-                base = base[~ug_arr[base]]
+            base = base[~ug_arr[base]]
         return active, base
 
     def hidden_point_indices(self) -> np.ndarray:
@@ -794,8 +913,6 @@ class MapCanvas(QWidget):
                     continue
                 if fid != int(floor.id):
                     continue
-            elif ug is not None and bool(ug[idx]) and not self.multi_level_mode:
-                continue
             out.append(int(idx))
         if not out:
             return np.zeros(0, dtype=np.int64)
@@ -885,31 +1002,9 @@ class MapCanvas(QWidget):
                 return res
 
             def _draw_level_badge(sx: float, sy: float, size: float, same_level: bool):
-                if same_level:
-                    fill = QColor("#1f8fff")
-                    edge = QColor(215, 240, 255, 235)
-                    ink = QColor(255, 255, 255, 245)
-                else:
-                    fill = QColor(18, 24, 34, 235)
-                    edge = QColor(165, 182, 204, 220)
-                    ink = QColor(225, 235, 248, 230)
-                r = max(5.0, size * 0.27)
-                cx = sx + size * 0.32
-                cy = sy + size * 0.32
-                p.save()
-                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                p.setBrush(fill)
-                p.setPen(QPen(edge, 1.1))
-                p.drawEllipse(QPointF(cx, cy), r, r)
-                p.setPen(QPen(ink, 1.15))
-                d = r * 0.52
-                p.drawLine(QPointF(cx - d, cy + 0.15 * r), QPointF(cx, cy - d * 0.95))
-                p.drawLine(QPointF(cx, cy - d * 0.95), QPointF(cx + d, cy + 0.15 * r))
-                p.drawLine(QPointF(cx - d * 0.78, cy + 0.52 * r),
-                           QPointF(cx, cy + 1.10 * r))
-                p.drawLine(QPointF(cx, cy + 1.10 * r),
-                           QPointF(cx + d * 0.78, cy + 0.52 * r))
-                p.restore()
+                # PNG-иконка слоёв из игры (синяя — тот же уровень, тёмная — другой).
+                r = max(5.5, size * 0.30)
+                draw_level_badge(p, sx + size * 0.33, sy + size * 0.33, r, same_level)
 
             def _draw_layer(layer_idx, *, labeled: bool, max_drawn: int,
                             hidden: bool = False):
@@ -991,6 +1086,10 @@ class MapCanvas(QWidget):
                             max_drawn=self.MAX_POINTS_DRAWN * 2, hidden=True)
             _draw_layer(base_idx, labeled=False, max_drawn=self.MAX_BASE_POINTS_DRAWN)
             _draw_layer(active_idx, labeled=True, max_drawn=self.MAX_POINTS_DRAWN)
+
+        # 2b. слой «Только подземные»: все пещеры/подземные локации на карте
+        if self._is_underground_layer() and floor is None:
+            self._draw_cave_markers(p, vx0, vy0, vx1, vy1)
 
         # 3. подсвеченная точка из поиска
         if self.highlight_point is not None:
@@ -1103,6 +1202,10 @@ class MapCanvas(QWidget):
                     self.set_mode("normal")
                     self.app.set_player_position_from_map(mx, my)
                 return
+            cave_gid = self.cave_at(pos)
+            if cave_gid is not None:
+                self.select_cave(int(cave_gid))
+                return
             point_idx = self.hoyo_at(pos)
             if point_idx is not None:
                 pd = self.app.points_db
@@ -1111,6 +1214,14 @@ class MapCanvas(QWidget):
                     restore = getattr(self.app, "restore_collected", None)
                     if callable(restore):
                         restore(int(pd.ids[point_idx]))
+                        self.update()
+                        return
+                # Ctrl+ЛКМ по метке на полной карте (F9): отметить собранной /
+                # вернуть на карту (быстрая отметка без меню).
+                if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                    toggle = getattr(self.app, "toggle_point_collected", None)
+                    if callable(toggle):
+                        toggle(int(point_idx))
                         self.update()
                         return
                 self.highlight_point = (float(pd.px[point_idx]), float(pd.py[point_idx]))
@@ -1164,13 +1275,26 @@ class MapCanvas(QWidget):
         for act in (act_pick, act_copy):
             act.setEnabled(inside)
         act_restore = None
-        if self.show_hoyolab:
-            point_idx = self.hoyo_at(pos)
-            if point_idx is not None and self._is_collected(point_idx):
-                pd = self.app.points_db
+        act_mark = None
+        point_idx = self.hoyo_at(pos) if self.show_hoyolab else None
+        if point_idx is not None:
+            pd = self.app.points_db
+            if self._is_collected(point_idx):
                 act_restore = menu.addAction(
-                    f"Вернуть метку «{pd.names[point_idx]}» (снять сбор)"
+                    f"Вернуть метку «{pd.names[int(point_idx)]}» (снять сбор)"
                 )
+            else:
+                act_mark = menu.addAction(
+                    f"Отметить собранной: «{pd.names[int(point_idx)]}»"
+                )
+        act_cave = None
+        cave_gid = self.cave_at(pos)
+        if cave_gid is not None:
+            ud = self._ud()
+            g = ud.group(cave_gid) if ud is not None else None
+            act_cave = menu.addAction(
+                f"Войти в эту пещеру: {g.title if g is not None else cave_gid}"
+            )
         chosen = menu.exec(event.globalPos())
         if chosen is None:
             return
@@ -1178,10 +1302,19 @@ class MapCanvas(QWidget):
             self.app.set_player_position_from_map(mx, my)
         elif chosen is act_copy and inside:
             QApplication.clipboard().setText(f"{mx:.1f}, {my:.1f}")
+        elif act_cave is not None and chosen is act_cave and cave_gid is not None:
+            self.canvas_clear_context()
+            self.set_underground_group(int(cave_gid))
+            self.update()
         elif act_restore is not None and chosen is act_restore:
             restore = getattr(self.app, "restore_collected", None)
             if callable(restore) and point_idx is not None:
                 restore(int(self.app.points_db.ids[point_idx]))
+                self.update()
+        elif act_mark is not None and chosen is act_mark:
+            mark = getattr(self.app, "mark_point_collected", None)
+            if callable(mark) and point_idx is not None:
+                mark(int(point_idx))
                 self.update()
 
     def keyPressEvent(self, event: QKeyEvent):
@@ -1230,6 +1363,7 @@ class MapWindow(QWidget):
 
         # ------------------------------------------------ вкладка «Поиск»
         tab_search = QWidget()
+        self.tab_search = tab_search
         ts = QVBoxLayout(tab_search)
         ts.setContentsMargins(0, 6, 0, 0)
         ts.setSpacing(8)
@@ -1276,8 +1410,19 @@ class MapWindow(QWidget):
         row2.addWidget(self.btn_undo)
         ts.addLayout(row2)
 
+        self.btn_mark_point = QPushButton("Отметить точку собранной")
+        self.btn_mark_point.setEnabled(False)
+        self.btn_mark_point.setToolTip(
+            "Отмечает выбранную на карте или в поиске точку как собранную.\n"
+            "На карте это также делается Ctrl+ЛКМ по метке или через ПКМ → "
+            "«Отметить собранной»."
+        )
+        self.btn_mark_point.clicked.connect(self.on_mark_selected_clicked)
+        ts.addWidget(self.btn_mark_point)
+
         # --------------------------------------------- вкладка «Точки HoYoLAB»
         tab_points = QWidget()
+        self.tab_points = tab_points
         tp = QVBoxLayout(tab_points)
         tp.setContentsMargins(0, 6, 0, 0)
         tp.setSpacing(8)
@@ -1289,10 +1434,10 @@ class MapWindow(QWidget):
         tp.addWidget(self.chk_points)
 
         hint2 = QLabel("Отметьте категории — их точки станут целями HUD/радара и появятся "
-                       "на карте с названиями. Точки телепортации, статуй и подземелий всегда "
-                       "показаны на карте значками без подписей. Слой целей группирует сундуки "
-                       "и другие точки на надземные и подземные; выбор сохраняется в "
-                       "data/filters.json и data/progress.db.")
+                       "на карте с названиями. Слой «Только подземные» показывает все пещеры "
+                       "с кнопкой «Войти в эту пещеру» (вкладка «Пещеры» и маркеры на карте). "
+                       "Отметить точку собранной можно на карте: Ctrl+ЛКМ по метке, ПКМ → "
+                       "«Отметить собранной» или кнопкой на вкладке «Поиск».")
         hint2.setObjectName("muted")
         hint2.setWordWrap(True)
         tp.addWidget(hint2)
@@ -1306,9 +1451,37 @@ class MapWindow(QWidget):
         self.category_panel.layer_changed.connect(self.on_layer_changed)
         tp.addWidget(self.category_panel, 1)
 
-        # Вкладка HoYoLAB-меток идёт ПЕРВОЙ, «Поиск» — второй.
+        # --------------------------------------------- вкладка «Пещеры»
+        self.tab_caves = QWidget()
+        tc = QVBoxLayout(self.tab_caves)
+        tc.setContentsMargins(0, 6, 0, 0)
+        tc.setSpacing(8)
+        cave_hint = QLabel(
+            "Все подземные локации (пещеры) из базы HoYoLAB. Нажмите "
+            "«Войти в эту пещеру», чтобы открыть её этаж на карте."
+        )
+        cave_hint.setObjectName("muted")
+        cave_hint.setWordWrap(True)
+        tc.addWidget(cave_hint)
+        self.cave_search_edit = QLineEdit()
+        self.cave_search_edit.setPlaceholderText("Поиск пещеры/подземной локации…")
+        self.cave_search_edit.setClearButtonEnabled(True)
+        self.cave_search_edit.textChanged.connect(self.on_cave_search_changed)
+        tc.addWidget(self.cave_search_edit)
+        self.cave_count_lbl = QLabel("")
+        self.cave_count_lbl.setObjectName("muted")
+        tc.addWidget(self.cave_count_lbl)
+        self.cave_list = QListWidget()
+        self.cave_list.setSpacing(3)
+        tc.addWidget(self.cave_list, 1)
+        self._cave_items = {}
+        self._cave_buttons = {}
+        self._populate_caves_tab()
+
+        # Вкладка HoYoLAB-меток идёт ПЕРВОЙ, «Поиск» — второй, «Пещеры» — третьей.
         self.tabs.addTab(tab_points, "Точки HoYoLAB")
         self.tabs.addTab(tab_search, "Поиск")
+        self.tabs.addTab(self.tab_caves, "Пещеры")
         self._update_points_tab_title()
 
         self.chk_hidden = QCheckBox("Скрытые метки")
@@ -1320,8 +1493,8 @@ class MapWindow(QWidget):
         self.chk_hidden.toggled.connect(self.on_toggle_hidden)
         sl.addWidget(self.chk_hidden)
 
-        self.info_lbl = QLabel("ЛКМ — панорама/выбор · Колесо — зум · ПКМ — меню · "
-                               "значок справа — подземные карты")
+        self.info_lbl = QLabel("ЛКМ — панорама/выбор · Ctrl+ЛКМ — отметить собранной · "
+                               "Колесо — зум · ПКМ — меню · значок справа — подземные карты")
         self.info_lbl.setObjectName("muted")
         self.info_lbl.setWordWrap(True)
         self.info_lbl.setMinimumHeight(44)
@@ -1334,6 +1507,102 @@ class MapWindow(QWidget):
         # всех виджетов окна, чтобы on_underground_changed уже мог писать в info_lbl).
         if self.canvas.multi_level_mode:
             self.canvas.set_multi_level(True, persist=False)
+
+    def _populate_caves_tab(self):
+        """Заполнить вкладку «Пещеры»: все подземные локации + кнопка входа."""
+        ud = getattr(self.canvas, "underground_data", None)
+        groups = sorted(
+            (getattr(ud, "groups", None) or []),
+            key=lambda g: (g.title.lower(), int(g.id)),
+        )
+        self.cave_list.clear()
+        self._cave_items.clear()
+        self._cave_buttons.clear()
+        for g in groups:
+            gid = int(g.id)
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, gid)
+            item.setToolTip(f"{g.title} — этажей: {len(g.floors)}")
+            item.setSizeHint(QSize(300, 44))
+            row = QWidget()
+            hl = QHBoxLayout(row)
+            hl.setContentsMargins(6, 3, 6, 3)
+            hl.setSpacing(6)
+            lbl = QLabel(f"{g.title}\nэтажей: {len(g.floors)}")
+            lbl.setStyleSheet("color: #e6edf3; font-size: 11px; background: transparent;")
+            lbl.setToolTip(g.title)
+            hl.addWidget(lbl, 1)
+            btn = QPushButton("Войти в эту пещеру")
+            btn.setObjectName("primary")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(26)
+            btn.setToolTip(f"Открыть подземную карту: {g.title}")
+            btn.clicked.connect(lambda _checked=False, gid=gid: self.enter_cave(gid))
+            hl.addWidget(btn)
+            self.cave_list.addItem(item)
+            self.cave_list.setItemWidget(item, row)
+            self._cave_items[gid] = item
+            self._cave_buttons[gid] = btn
+        self._update_caves_count()
+
+    def _update_caves_count(self, shown: Optional[int] = None):
+        total = self.cave_list.count()
+        if shown is None:
+            shown = sum(1 for r in range(total) if not self.cave_list.item(r).isHidden())
+        if hasattr(self, "cave_count_lbl"):
+            self.cave_count_lbl.setText(f"Показано пещер: {shown} из {total}")
+        if hasattr(self, "tabs"):
+            self.tabs.setTabText(2, f"Пещеры ({total})")
+
+    def on_cave_search_changed(self, text: str):
+        q = str(text or "").strip().lower()
+        shown = 0
+        for gid, item in self._cave_items.items():
+            title = item.toolTip().lower()
+            hidden = bool(q) and q not in title
+            item.setHidden(hidden)
+            row = self.cave_list.itemWidget(item)
+            if row is not None:
+                row.setVisible(not hidden)
+            if not hidden:
+                shown += 1
+        self._update_caves_count(shown)
+
+    def enter_cave(self, group_id: int) -> bool:
+        """Открыть выбранную пещеру (подземную локацию) на её этаже."""
+        ok = bool(self.canvas.set_underground_group(int(group_id)))
+        if ok:
+            self.canvas.setFocus()
+        return ok
+
+    def on_cave_selected(self, group_id: int):
+        """Синхронизировать выбор пещеры на карте со списком вкладки."""
+        item = getattr(self, "_cave_items", {}).get(int(group_id))
+        if item is not None:
+            self.cave_list.setCurrentItem(item)
+            self.cave_list.scrollToItem(item)
+
+    def on_mark_selected_clicked(self):
+        idx = self.canvas.selected_point_idx
+        if idx is None:
+            self.info_lbl.setText(
+                "Сначала выберите точку на карте или в поиске (ЛКМ по метке)."
+            )
+            return
+        toggle = getattr(self.app, "toggle_point_collected", None)
+        if callable(toggle):
+            toggle(int(idx))
+            self.on_point_picked(int(idx))
+
+    def on_collected_changed(self):
+        """Обновить окно карты после отметки/возврата точки (F9)."""
+        self._update_points_tab_title()
+        if self.canvas.selected_point_idx is not None:
+            try:
+                self.on_point_picked(int(self.canvas.selected_point_idx))
+            except Exception:
+                pass
+        self.canvas.update()
 
     @staticmethod
     def _section(text: str) -> QLabel:
@@ -1405,6 +1674,13 @@ class MapWindow(QWidget):
             self.category_panel.set_layer(getattr(self.app, "target_layer", "all"), emit=False)
         finally:
             self._syncing_categories = False
+        layer = getattr(self.app, "target_layer", "all")
+        # Слой «Только подземные»: показываем вкладку со ВСЕМИ пещерами и
+        # кнопками «Войти в эту пещеру» у каждой.
+        if layer == "underground":
+            self.tabs.setCurrentWidget(self.tab_caves)
+        elif self.tabs.currentWidget() is self.tab_caves:
+            self.tabs.setCurrentWidget(self.tab_points)
         self.canvas.update()
 
     def hide_to_tray(self):
@@ -1509,6 +1785,12 @@ class MapWindow(QWidget):
         self.info_lbl.setText(
             f"{shape_glyph(sh)} {name}\n{group}{floor_line}{extra}{hidden_line}"
         )
+        btn = getattr(self, "btn_mark_point", None)
+        if btn is not None:
+            collected = self.canvas._is_collected(point_idx)
+            btn.setEnabled(True)
+            btn.setText("Вернуть метку (снять сбор)" if collected
+                        else "Отметить точку собранной")
 
     # ---------------------------------------------------------------- modes
     def toggle_pick_mode(self):
@@ -1530,17 +1812,17 @@ class MapWindow(QWidget):
             self.info_lbl.setText(
                 f"Подземная карта: {floor.name}\n"
                 "Точки этажа показаны на подложке; значок справа переключает этажи. "
-                "Подземные этажи доступны только в окне карты (F9)."
+                "В игре трекинг подхватывает подземный этаж по карте/значкам слоёв."
             )
         elif enabled:
             self.info_lbl.setText(
                 "Многоуровневая карта: выберите подземную локацию и этаж в панели справа.\n"
-                "Подземные этажи доступны только в окне карты (F9) — в игре привязка "
-                "идёт по наземной карте."
+                "Подземные цели видны на обзоре; в игре трекинг подхватывает этаж по карте."
             )
         else:
             self.info_lbl.setText(
-                "Карта Тейвата. Значок справа — подземные карты (только в окне F9)."
+                "Карта Тейвата. Значок справа — подземные карты; слой «Только подземные» "
+                "показывает все пещеры с кнопкой входа."
             )
 
     # ---------------------------------------------------------------- info

@@ -14,15 +14,13 @@ from PyQt6.QtWidgets import (
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from ..points import PRESETS
-
 
 class CategoryFilterPanel(QWidget):
-    """Поиск, пресеты и дерево категорий с трёхпозиционными группами.
+    """Поиск и дерево категорий с трёхпозиционными группами.
 
     Сигнал ``selection_changed(set[int])`` испускается после изменения выбора
-    пользователем или программно через :meth:`check_all` / :meth:`uncheck_all` /
-    :meth:`apply_preset`. :meth:`set_selected_types` сигнал не испускает.
+    пользователем или программно через :meth:`check_all` / :meth:`uncheck_all`.
+    :meth:`set_selected_types` сигнал не испускает.
     """
 
     selection_changed = pyqtSignal(object)
@@ -61,19 +59,6 @@ class CategoryFilterPanel(QWidget):
         self.search_box.setClearButtonEnabled(True)
         self.search_box.textChanged.connect(self.filter_tree)
         layout.addWidget(self.search_box)
-
-        preset_row = QHBoxLayout()
-        preset_row.setSpacing(6)
-        self.preset_combo = QComboBox()
-        self.preset_combo.addItem("— готовый набор —")
-        for name in PRESETS:
-            self.preset_combo.addItem(name)
-        preset_row.addWidget(self.preset_combo, 1)
-        self.btn_preset = QPushButton("Применить")
-        self.btn_preset.setToolTip("Заменить выбранные категории готовым набором")
-        self.btn_preset.clicked.connect(self.apply_preset)
-        preset_row.addWidget(self.btn_preset)
-        layout.addLayout(preset_row)
 
         layer_row = QHBoxLayout()
         layer_row.setSpacing(6)
@@ -254,32 +239,6 @@ class CategoryFilterPanel(QWidget):
 
     def uncheck_all(self):
         self._set_selection(set())
-
-    def apply_preset(self):
-        idx = self.preset_combo.currentIndex()
-        if idx <= 0:
-            return
-        name = self.preset_combo.itemText(idx)
-        keywords = [kw.lower() for kw in PRESETS.get(name, [])]
-        matched: Set[int] = set()
-        for cid_str, info in self.categories.items():
-            try:
-                cid = int(cid_str)
-            except (TypeError, ValueError):
-                continue
-            if cid not in self.items_map:
-                continue
-            text = f"{info.get('name', '')} {info.get('group', '')}".lower()
-            if any(kw in text for kw in keywords):
-                matched.add(cid)
-        if not matched:
-            self.count_lbl.setText(f"Пресет «{name}»: подходящих категорий нет")
-            return
-        self._set_selection(matched)
-        self.count_lbl.setText(
-            f"Пресет «{name}»: выбрано категорий — {len(matched)} "
-            f"(из {len(self.items_map)})"
-        )
 
     # ---------------------------------------------------------------- search
     def filter_tree(self, text: str):

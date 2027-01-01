@@ -4,6 +4,7 @@ import queue
 import threading
 import time
 import traceback
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import Optional
 
@@ -17,6 +18,9 @@ from .vision.arrow import ArrowDetector
 from .vision.fullmap import FullMapCalibrator
 from .vision.minimap import MatchResult, MinimapGeometry, MinimapLocalizer
 from .vision.ui_detect import UiDetector
+from .vision.icon_state import UndergroundIconDetector, floor_for_panel_level
+from .vision.underground_fullmap import FloorCalibration, FloorMapCalibrator
+from .vision.underground_localizer import FloorMinimap
 from .vision.underground_match import UndergroundMatcher
 
 
@@ -44,6 +48,12 @@ class TrackerSnapshot:
     underground_group_id: int = 0
     underground_name: str = ""
     underground_score: float = 0.0
+    # Открыт подземный слой карты (по игровым значкам слоёв)
+    underground_icon: bool = False
+    # Игрок в подземелье/пещере (вышел с карты, где была панель уровней)
+    in_underground: bool = False
+    # Автоматическое отслеживание карт уровней включено
+    underground_tracking: bool = True
     # Клиентский прямоугольник окна игры (для оверлея мини-карты)
     window_left: int = 0
     window_top: int = 0
@@ -58,7 +68,8 @@ class TrackingService:
                  minimap: Optional[MinimapLocalizer] = None,
                  arrows: Optional[ArrowDetector] = None,
                  ui: Optional[UiDetector] = None,
-                 underground_matcher: Optional[UndergroundMatcher] = None):
+                 underground_matcher: Optional[UndergroundMatcher] = None,
+                 floor_calibrator: Optional[FloorMapCalibrator] = None):
         self.settings = settings
         self.mapdata = mapdata
         tcfg = settings["tracking"]
@@ -105,6 +116,7 @@ class TrackingService:
         )
         self.arrows = arrows or ArrowDetector()
         self.ui = ui or UiDetector(threshold=self.map_threshold)
+        self.icon_detector = UndergroundIconDetector()
         self.underground_matcher = underground_matcher
         if self.underground_matcher is None:
             try:
@@ -114,6 +126,16 @@ class TrackingService:
             except Exception as exc:
                 print(f"[service] Подземные карты недоступны: {exc}")
                 self.underground_matcher = None
+        self.floor_calibrator = floor_calibrator
+        if self.floor_calibrator is None:
+            try:
+                self.floor_calibrator = FloorMapCalibrator(
+                    mapdata, data_dir=getattr(mapdata, "data_dir", "data"),
+                    cache_dir="data/cache",
+                )
+            except Exception as exc:
+                print(f"[service] Привязка по этажам недоступна: {exc}")
+                self.floor_calibrator = None
 
         self.window = GameWindowFinder(capcfg["game_exes"])
         self.grabber = ScreenGrabber(
@@ -157,6 +179,12 @@ class TrackingService:
         self._ug_group_id = 0
         self._ug_name = ""
         self._ug_score = 0.0
+        self._ug_icon = False
+        self._ug_levels_panel = False
+        self._in_underground = False
+        self._ug_tracking_enabled = True
+        self._ug_manual_floor = 0
+        self._floor_localizers: "OrderedDict[int, object]" = OrderedDict()
 
         self.commands: "queue.Queue[tuple]" = queue.Queue()
         self._lock = threading.Lock()
@@ -196,6 +224,14 @@ class TrackingService:
         """Приостановить захват, пока поверх игры открыто наше окно карты."""
         self.commands.put(("pause", bool(paused)))
 
+    def set_underground_tracking(self, enabled: bool):
+        """Вкл/выкл автоматическое отслеживание подземных карт уровней."""
+        self.commands.put(("ug_tracking", bool(enabled)))
+
+    def set_underground_floor(self, floor_id: int):
+        """Вручную выбрать этаж для трекинга в игре (0 — вернуть авторежим)."""
+        self.commands.put(("ug_floor", int(floor_id or 0)))
+
     def grab_frame(self):
         """Разовый снимок текущего кадра (для диагностики и проверки лута)."""
         # отдельный finder: не трогаем состояние рабочего потока
@@ -207,6 +243,50 @@ class TrackingService:
             return grabber.grab_normalized(geom)
         finally:
             grabber.close()
+
+    # ------------------------------------------------------ underground maps
+    def _floor_info(self, floor_id: int):
+        matcher = self.underground_matcher
+        if matcher is None:
+            return None
+        try:
+            return matcher.floor(int(floor_id))
+        except Exception:
+            return None
+
+    def _floor_localizer(self, floor_id: int):
+        """Локальный трекер по подложке подземного этажа (с кэшем)."""
+        fid = int(floor_id or 0)
+        if fid <= 0:
+            return None
+        cached = self._floor_localizers.get(fid)
+        if cached is not None:
+            self._floor_localizers.move_to_end(fid)
+            return cached if cached is not False else None
+        floor = self._floor_info(fid)
+        if floor is None:
+            self._floor_localizers[fid] = False
+            return None
+        try:
+            localizer = FloorMinimap(
+                self.mapdata, floor, self.geom,
+                weights=tuple(self.tracking_cfg.get("channel_weights", (0.5, 0.25, 0.25))),
+            )
+        except Exception as exc:
+            print(f"[ug] Не удалось подготовить миникарту этажа {fid}: {exc}")
+            self._floor_localizers[fid] = False
+            return None
+        self._floor_localizers[fid] = localizer
+        while len(self._floor_localizers) > 4:
+            self._floor_localizers.popitem(last=False)
+        return localizer
+
+    def _tracking_minimap(self):
+        if self._in_underground and self._ug_floor_id:
+            loc = self._floor_localizer(self._ug_floor_id)
+            if loc is not None:
+                return loc
+        return self.minimap
 
     # ------------------------------------------------------------ publishing
     def _set_snapshot(self, **fields):
@@ -233,6 +313,9 @@ class TrackingService:
         fields.setdefault("underground_group_id", int(self._ug_group_id))
         fields.setdefault("underground_name", self._ug_name)
         fields.setdefault("underground_score", float(self._ug_score))
+        fields.setdefault("underground_icon", bool(self._ug_icon))
+        fields.setdefault("in_underground", bool(self._in_underground))
+        fields.setdefault("underground_tracking", bool(self._ug_tracking_enabled))
         fields["fps"] = round(self._fps, 1)
         self._set_snapshot(**fields)
 
@@ -288,7 +371,51 @@ class TrackingService:
                 self._ug_group_id = 0
                 self._ug_name = ""
                 self._ug_score = 0.0
+                self._ug_icon = False
+                self._ug_levels_panel = False
+                self._in_underground = False
+                self._ug_manual_floor = 0
                 self.filter.set_heading(None, 0.0)
+            elif cmd == "ug_tracking":
+                self._ug_tracking_enabled = bool(arg)
+                if not self._ug_tracking_enabled:
+                    self._ug_floor_id = 0
+                    self._ug_group_id = 0
+                    self._ug_name = ""
+                    self._ug_score = 0.0
+                    self._ug_icon = False
+                    self._in_underground = False
+                    self._set_notice("Отслеживание подземных карт выключено", 3.0)
+                else:
+                    self._set_notice(
+                        "Отслеживание подземных карт включено: откройте карту в игре "
+                        "или выберите этаж в F9", 4.0)
+                self._k_tune_pending = bool(self.has_pos)
+            elif cmd == "ug_floor":
+                fid = int(arg or 0)
+                if fid <= 0:
+                    self._ug_manual_floor = 0
+                    self._ug_floor_id = 0
+                    self._ug_group_id = 0
+                    self._ug_name = ""
+                    self._ug_score = 0.0
+                    self._in_underground = False
+                    self._set_notice("Подземный трекинг: авторежим по карте", 3.0)
+                else:
+                    floor = self._floor_info(fid)
+                    if floor is None:
+                        self._set_notice(f"Этаж {fid} не найден в базе подземных карт", 3.0)
+                    else:
+                        self._ug_manual_floor = fid
+                        self._ug_floor_id = fid
+                        self._ug_group_id = int(getattr(floor, "group_id", 0) or 0)
+                        self._ug_name = str(getattr(floor, "name", "") or "")
+                        self._ug_score = 1.0
+                        self._ug_icon = True
+                        self._in_underground = True
+                        self._set_notice(
+                            f"Подземный трекинг: этаж «{self._ug_name or fid}»", 3.0)
+                self._k_tune_pending = bool(self.has_pos)
             elif cmd == "pause":
                 self._paused = bool(arg)
                 self._last_track_t = 0.0
@@ -354,10 +481,35 @@ class TrackingService:
         # ---------------- карта закрыта: обычный трекинг ----------------------
         if self._was_map_open:
             self._was_map_open = False
+            calib_ok = bool(self._calib_ok_this_open)
             self._calib_ok_this_open = False
-            self._k_tune_pending = bool(self.has_pos)
-            self._k_tune_started = now
-            self._k_tune_deadline = now + 8.0
+            # Логика пользователя: вышли с карты, где справа была панель
+            # уровней / синие значки слоёв -> игрок в пещере; панели нет
+            # (выбрана «Гора» или обычная наземная карта) -> обычная земля.
+            if self._ug_manual_floor > 0 and self._ug_tracking_enabled:
+                self._in_underground = True
+                self._ug_floor_id = int(self._ug_manual_floor)
+            elif self._ug_tracking_enabled and (self._ug_icon or self._ug_floor_id):
+                # Синяя кнопка слоёв/значки у ТП (или распознанный этаж) —
+                # игрок в пещере. Одна лишь светлая панель справа не признак:
+                # на наземной карте там же бывают кнопки зума/маркеры.
+                self._in_underground = True
+            else:
+                self._in_underground = False
+                if self._ug_manual_floor <= 0:
+                    self._ug_floor_id = 0
+                    self._ug_group_id = 0
+                    self._ug_name = ""
+                    self._ug_score = 0.0
+                    self._ug_icon = False
+            # Если карта в этом открытии успешно привязана, масштаб k уже
+            # известен из преобразования карты (cal.scale) — повторный
+            # тяжёлый подбор масштаба по миникарте не нужен. Иначе (карта не
+            # привязалась) подбираем k по миникарте как раньше.
+            self._k_tune_pending = bool(self.has_pos) and not calib_ok
+            if self._k_tune_pending:
+                self._k_tune_started = now
+                self._k_tune_deadline = now + 8.0
             self._last_track_t = 0.0
         if self._force_calib:
             self._force_calib = False
@@ -371,7 +523,8 @@ class TrackingService:
         if self._k_tune_pending:
             if now - self._k_tune_started >= 0.20:
                 self._last_retune_t = now
-                res = self.minimap.tune_scale(
+                loc = self._tracking_minimap()
+                res = loc.tune_scale(
                     frame, self.map_x, self.map_y, self.k_min, self.k_max,
                     self.k_step, self.min_energy, search=3,
                 )
@@ -398,29 +551,188 @@ class TrackingService:
         self._track_step(frame, now, game_fields)
 
     # ------------------------------------------------------------ calibration
+    def _calibrate_floor(self, frame, cal_hint=None, preferred=(),
+                         allow_global: bool = False):
+        fc = self.floor_calibrator
+        if fc is None or not self._ug_tracking_enabled:
+            return None
+        try:
+            if not fc.available():
+                return None
+            return fc.locate(
+                frame, cal_hint=cal_hint,
+                preferred_floor_ids=preferred,
+                allow_global=allow_global, wait_global=False,
+            )
+        except Exception as exc:
+            print(f"[ug-map] Ошибка привязки по этажу: {exc}")
+            return None
+
     def _calibrate(self, frame, now: float, game_fields: dict):
         self._map_detail = "Привязка по открытой карте…"
         self._publish_map_state(now, game_fields, force_status="calibrating")
-        if not self.calibrator.ensure_ready(wait=False):
-            self._map_detail = "Готовлю индекс эталонной карты…"
-            return
-        res = self.calibrator.locate(frame)
-        if res is None:
-            # Подземный слой затемняет наземную карту на фоне — пробуем ещё раз
-            # по осветлённому кадру (преобразование то же самое, координаты те же).
-            try:
-                bright = cv2.convertScaleAbs(frame, alpha=1.15, beta=35)
-                res = self.calibrator.locate(bright)
-            except Exception:
-                res = None
-        if res is None:
-            self._calib_ok_this_open = False
-            stats = self.calibrator.last_stats
-            self._map_detail = (
-                f"Не удалось привязать карту (признаков: {stats.get('query_kp', 0)}, "
-                f"совпадений: {stats.get('matches', 0)}) — попробую ещё раз"
-            )
-            return
+
+        # --- признаки подземного слоя по игровым значкам ---------------------
+        # Синяя круглая кнопка слоёв у правого края бывает и на наземной
+        # карте, поэтому подземным сигналом считаем панель уровней справа
+        # или синие кружки слоёв у телепортов/меток.
+        try:
+            icon_state = self.icon_detector.detect(frame)
+        except Exception:
+            icon_state = None
+        levels_panel = bool(getattr(icon_state, "levels_panel", False)) if icon_state else False
+        blue_badges = int(getattr(icon_state, "blue_badges", 0) or 0) if icon_state else 0
+        active_level = int(getattr(icon_state, "active_level", 0) or 0) if icon_state else 0
+        level_count = int(getattr(icon_state, "level_count", 0) or 0) if icon_state else 0
+        # Панель этажей сама по себе (верхняя «Гора») — ещё не подземный слой:
+        # подземный режим включает активная (синяя) кнопка уровня или синие
+        # значки слоёв у телепортов/меток.
+        ug_layer = bool(icon_state is not None
+                        and (blue_badges > 0 or (levels_panel and active_level > 0)))
+        self._ug_levels_panel = levels_panel
+        prev_floor_id = int(self._ug_floor_id)
+        prev_group_id = int(self._ug_group_id)
+        prev_name = self._ug_name
+        prev_score = float(self._ug_score)
+        prev_icon = bool(self._ug_icon)
+
+        # Этаж по правой панели игры: кнопки уровней сверху вниз совпадают с
+        # порядком floors в группе HoYoLAB. Если группа уже известна, сначала
+        # проверяем именно этот этаж (даже если в прошлый раз распознали
+        # соседний уровень).
+        panel_floor_id = 0
+        hint_group_id = prev_group_id
+        if hint_group_id <= 0 and self._ug_manual_floor > 0:
+            mf = self._floor_info(self._ug_manual_floor)
+            hint_group_id = int(getattr(mf, "group_id", 0) or 0)
+        if ug_layer and levels_panel and active_level > 0 and hint_group_id > 0:
+            matcher = self.underground_matcher
+            ud = getattr(matcher, "ud", None) if matcher is not None else None
+            grp = ud.group(hint_group_id) if ud is not None else None
+            if grp is not None:
+                try:
+                    panel_floor_id = int(floor_for_panel_level(grp.floors, active_level) or 0)
+                except Exception:
+                    panel_floor_id = 0
+                if level_count > 0 and len(grp.floors) != level_count:
+                    # Число кнопок не совпало с числом этажей группы — не
+                    # доверяем сопоставлению по номеру, пусть решает SIFT.
+                    panel_floor_id = 0
+
+        preferred = []
+        if self._ug_tracking_enabled:
+            if self._ug_manual_floor > 0:
+                preferred.append(int(self._ug_manual_floor))
+            if panel_floor_id > 0 and panel_floor_id not in preferred:
+                preferred.append(panel_floor_id)
+            if prev_floor_id > 0 and prev_floor_id not in preferred:
+                preferred.append(prev_floor_id)
+
+        # --- 1) прямой поиск по подложкам этажей (если этаж уже известен) ----
+        floor_cal: Optional[FloorCalibration] = None
+        if preferred:
+            floor_cal = self._calibrate_floor(
+                frame, preferred=preferred, allow_global=False)
+
+        res = None
+        cal = None
+        if floor_cal is not None:
+            cal = floor_cal.cal
+        else:
+            # --- 2) привязка по наземной карте (нужна как подсказка/фолбэк) --
+            if not self.calibrator.ensure_ready(wait=False):
+                self._map_detail = "Готовлю индекс эталонной карты…"
+                return
+            res = self.calibrator.locate(frame)
+            if res is None:
+                # Подземный слой затемняет наземную карту на фоне — пробуем ещё
+                # раз по осветлённому кадру (преобразование то же, координаты те же).
+                try:
+                    bright = cv2.convertScaleAbs(frame, alpha=1.15, beta=35)
+                    res = self.calibrator.locate(bright)
+                except Exception:
+                    res = None
+            if res is not None and self._ug_tracking_enabled and (ug_layer or preferred):
+                # Ищем этаж по подложкам HoYoLAB, подсказав области из наземной
+                # привязки; при отсутствии подсказки/совпадения — по глобальному
+                # индексу всех этажей (строится в фоне).
+                floor_cal = self._calibrate_floor(
+                    frame, cal_hint=res, preferred=preferred,
+                    allow_global=bool(ug_layer),
+                )
+            elif res is None and self._ug_tracking_enabled and ug_layer:
+                floor_cal = self._calibrate_floor(frame, allow_global=True)
+            if floor_cal is not None:
+                cal = floor_cal.cal
+            elif res is not None:
+                cal = res
+            else:
+                self._calib_ok_this_open = False
+                stats = self.calibrator.last_stats
+                self._map_detail = (
+                    f"Не удалось привязать карту (признаков: {stats.get('query_kp', 0)}, "
+                    f"совпадений: {stats.get('matches', 0)}) — попробую ещё раз"
+                )
+                return
+
+        # --- распознавание/сохранение подземного этажа ----------------------
+        self._ug_floor_id = 0
+        self._ug_group_id = 0
+        self._ug_name = ""
+        self._ug_score = 0.0
+        self._ug_icon = False
+        if floor_cal is not None:
+            self._ug_floor_id = int(floor_cal.floor_id)
+            self._ug_group_id = int(floor_cal.group_id)
+            self._ug_name = floor_cal.floor_name
+            self._ug_score = float(floor_cal.score)
+            self._ug_icon = True
+        else:
+            if self._ug_tracking_enabled and self._ug_manual_floor > 0 and ug_layer:
+                floor = self._floor_info(self._ug_manual_floor)
+                self._ug_floor_id = int(self._ug_manual_floor)
+                self._ug_group_id = int(getattr(floor, "group_id", 0) or 0)
+                self._ug_name = str(getattr(floor, "name", "") or "")
+                self._ug_icon = True
+            elif self._ug_tracking_enabled and panel_floor_id > 0 and ug_layer:
+                floor = self._floor_info(panel_floor_id)
+                self._ug_floor_id = int(panel_floor_id)
+                self._ug_group_id = int(getattr(floor, "group_id", 0) or 0)
+                self._ug_name = str(getattr(floor, "name", "") or "")
+                self._ug_icon = True
+            # старый матчинг по подложкам (NCC поверх наземной привязки) —
+            # только как резерв, если прямой SIFT-привязка этажа не сработала
+            if (self.underground_matcher is not None and res is not None
+                    and self.underground_matcher.available()
+                    and self._ug_tracking_enabled and ug_layer and not self._ug_floor_id):
+                ug = None
+                try:
+                    ug = self.underground_matcher.match(frame, res)
+                    if ug is None:
+                        ug = self.underground_matcher.match(
+                            frame, res, min_score=0.22, min_margin=0.02
+                        )
+                except Exception as exc:
+                    print(f"[ug] Ошибка распознавания подземной карты: {exc}")
+                    ug = None
+                if ug is not None:
+                    floor = self.underground_matcher.floor(ug.floor_id)
+                    self._ug_floor_id = int(ug.floor_id)
+                    self._ug_group_id = int(ug.group_id)
+                    self._ug_name = floor.name if floor is not None else ""
+                    self._ug_score = float(ug.score)
+                    self._ug_icon = True
+            if not self._ug_floor_id and self._ug_tracking_enabled:
+                # Не сбрасываем уже распознанный этаж из-за одного неудачного
+                # кадра, пока открыт подземный слой.
+                if ug_layer and prev_floor_id > 0:
+                    self._ug_floor_id = prev_floor_id
+                    self._ug_group_id = prev_group_id
+                    self._ug_name = prev_name
+                    self._ug_score = prev_score
+                self._ug_icon = bool(ug_layer or (self._ug_icon and prev_icon))
+        if floor_cal is not None:
+            self._in_underground = True
 
         h, w = frame.shape[:2]
         # Игра часто открывает карту не строго на игроке (после панорамирования
@@ -434,36 +746,20 @@ class TrackingService:
         pos_src = "центр экрана (карта открыта на игроке)"
         arrow_heading = None
         if pose is not None:
-            ax, ay = res.screen_to_map(pose.x, pose.y)
+            ax, ay = cal.screen_to_map(pose.x, pose.y)
             ax, ay = self.mapdata.clamp(ax, ay)
-            if self.mapdata.in_bounds(ax, ay, margin=2.0):
+            arrow_ok = self.mapdata.in_bounds(ax, ay, margin=2.0)
+            if floor_cal is not None:
+                arrow_ok = arrow_ok and floor_cal.contains_world(ax, ay, margin=0.35)
+            if arrow_ok:
                 mx, my = ax, ay
                 pos_src = f"стрелка игрока ({pose.x:.0f},{pose.y:.0f})"
                 arrow_heading = pose
             else:
-                mx, my = res.screen_to_map(w / 2.0, h / 2.0)
+                mx, my = cal.screen_to_map(w / 2.0, h / 2.0)
         else:
-            mx, my = res.screen_to_map(w / 2.0, h / 2.0)
+            mx, my = cal.screen_to_map(w / 2.0, h / 2.0)
         mx, my = self.mapdata.clamp(mx, my)
-
-        # Распознаём активный подземный этаж по подложкам HoYoLAB, используя
-        # привязку по видимой (затемнённой) наземной карте.
-        self._ug_floor_id = 0
-        self._ug_group_id = 0
-        self._ug_name = ""
-        self._ug_score = 0.0
-        if self.underground_matcher is not None and self.underground_matcher.available():
-            try:
-                ug = self.underground_matcher.match(frame, res)
-            except Exception as exc:
-                print(f"[ug] Ошибка распознавания подземной карты: {exc}")
-                ug = None
-            if ug is not None:
-                floor = self.underground_matcher.floor(ug.floor_id)
-                self._ug_floor_id = int(ug.floor_id)
-                self._ug_group_id = int(ug.group_id)
-                self._ug_name = floor.name if floor is not None else ""
-                self._ug_score = float(ug.score)
 
         self.filter.reset(mx, my)
         if arrow_heading is not None:
@@ -473,13 +769,22 @@ class TrackingService:
         self.has_pos = True
         self.map_x, self.map_y = mx, my
         self._good_x, self._good_y = mx, my
+        # Масштаб миникарты сразу берём из привязки открытой карты: scale
+        # преобразования «экран -> мировая карта» в пикселях карты на пиксель
+        # экрана и есть k (для подземного этажа — после пересчёта bbox).
+        try:
+            cal_scale = float(cal.scale)
+            if np.isfinite(cal_scale) and cal_scale > 0:
+                self.k = float(np.clip(cal_scale, self.k_min, self.k_max))
+        except Exception:
+            pass
         self._misses = 0
         self._conf = 1.0
         self._last_track_t = 0.0
         self._calib_ok_this_open = True
         self._k_tune_pending = False
         self._last_retune_t = -1e9
-        self._last_inliers = int(res.inliers)
+        self._last_inliers = int(cal.inliers)
         self._map_detail = ""
         ug_note = ""
         if self._ug_floor_id:
@@ -487,15 +792,34 @@ class TrackingService:
             if len(ug_title) > 42:
                 ug_title = ug_title[:41] + "…"
             ug_note = f" · подземная карта: {ug_title}"
-        self._set_notice(
-            f"Привязано по карте: {res.inliers} совпадений, масштаб {res.scale:.2f} "
-            f"({pos_src}){ug_note}", 4.0
-        )
-        print(f"[calib] ok: inliers={res.inliers} matches={res.matches} "
-              f"ratio={res.inlier_ratio:.2f} scale={res.scale:.3f} angle={res.angle_deg:.2f} "
-              f"level={res.level} pos={mx:.1f},{my:.1f} ({pos_src}) "
-              f"ug={self._ug_floor_id}/{self._ug_name!r} ({self._ug_score:.2f}) "
-              f"time={self.calibrator.last_stats.get('time', 0):.2f}s")
+        elif self._ug_icon:
+            ug_note = " · подземный слой (по значкам)"
+        if floor_cal is not None:
+            floor_title = self._ug_name or f"этаж {self._ug_floor_id}"
+            if len(floor_title) > 42:
+                floor_title = floor_title[:41] + "…"
+            self._set_notice(
+                f"Привязано по этажу «{floor_title}»: {cal.inliers} совпадений, "
+                f"масштаб {cal.scale:.2f} ({pos_src})", 4.0
+            )
+        else:
+            self._set_notice(
+                f"Привязано по карте: {cal.inliers} совпадений, масштаб {cal.scale:.2f} "
+                f"({pos_src}){ug_note}", 4.0
+            )
+        if floor_cal is not None:
+            print(f"[calib] floor-map: floor={floor_cal.floor_id}/{floor_cal.floor_name!r} "
+                  f"inliers={floor_cal.inliers} matches={floor_cal.matches} "
+                  f"ncc={floor_cal.ncc:.2f} score={floor_cal.score:.2f} "
+                  f"scale={cal.scale:.3f} pos={mx:.1f},{my:.1f} ({pos_src}) "
+                  f"time={floor_cal.time:.2f}s"
+                  + (f" surface_hint={res.inliers}" if res is not None else ""))
+        else:
+            print(f"[calib] ok: inliers={cal.inliers} matches={cal.matches} "
+                  f"ratio={cal.inlier_ratio:.2f} scale={cal.scale:.3f} angle={cal.angle_deg:.2f} "
+                  f"level={cal.level} pos={mx:.1f},{my:.1f} ({pos_src}) "
+                  f"ug={self._ug_floor_id}/{self._ug_name!r} ({self._ug_score:.2f}) icon_ug={self._ug_icon} "
+                  f"time={self.calibrator.last_stats.get('time', 0):.2f}s")
 
     def _publish_map_state(self, now: float, game_fields: dict, force_status: Optional[str] = None):
         if force_status is not None:
@@ -538,9 +862,14 @@ class TrackingService:
         """Полный перебор масштабов вокруг заданной позиции (с кулдауном)."""
         self._last_retune_t = now
         sx, sy = self.mapdata.clamp(float(sx), float(sy))
-        res = self.minimap.tune_scale(
+        loc = self._tracking_minimap()
+        # При повторном подборе масштаба (после промахов или слабого
+        # совпадения) ищем в расширенном окне: позиция могла немного
+        # разойтись с предсказанием, пока карта была открыта/закрыта.
+        search = max(int(self.search_radius), int(self.search_loose))
+        res = loc.tune_scale(
             frame, sx, sy, self.k_min, self.k_max,
-            self.k_step, self.min_energy, search=self.search_radius,
+            self.k_step, self.min_energy, search=search,
         )
         if res is None or res.score < self.ncc_accept:
             return None
@@ -564,14 +893,15 @@ class TrackingService:
         pred = self.filter.predict(dt)
         search = self.search_radius if self._misses == 0 else self.search_loose
 
+        loc = self._tracking_minimap()
         best: Optional[MatchResult] = None
         for kk in (self.k * 0.95, self.k, self.k * 1.05):
             if not (self.k_min <= kk <= self.k_max):
                 continue
-            tpl = self.minimap.build_template(frame, kk)
+            tpl = loc.build_template(frame, kk)
             if tpl is None or tpl.energy < self.min_energy:
                 continue
-            m = self.minimap.match(pred[0], pred[1], tpl, search)
+            m = loc.match(pred[0], pred[1], tpl, search)
             if m is not None and (best is None or m.metric > best.metric):
                 best = m
 
